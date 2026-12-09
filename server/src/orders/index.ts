@@ -1,4 +1,5 @@
-import { LATE_CHECK_INTERVAL_MS, DB_PATH, readTimeScale } from "@/config";
+import { LATE_CHECK_INTERVAL_MS, readTimeScale } from "@/config";
+import type { Database } from "@/db";
 import { inventory as INITIAL_STOCK } from "@/orders/model";
 import { createRepository } from "@/orders/repository";
 import { createOrderService, type OrderService } from "@/orders/service";
@@ -7,20 +8,21 @@ import { startLateWatcher } from "@/orders/timers";
 import { addSyncContributor, broadcast } from "@/ws/server";
 
 export interface OrdersOptions {
-  dbPath?: string;
+  /** The shared connection (src/db.ts). Whoever opened it closes it, not this module. */
+  db: Database;
   timeScale?: number;
   lateCheckIntervalMs?: number;
 }
 
 export interface OrdersModule {
   service: OrderService;
-  /** Stops the timer and closes the database. */
+  /** Stops the timer. The database is closed by whoever opened it. */
   stop(): void;
 }
 
 /** Wires the whole orders block: database, service, handlers, sync and timers. */
-export function setupOrders(options: OrdersOptions = {}): OrdersModule {
-  const repo = createRepository(options.dbPath ?? DB_PATH);
+export function setupOrders(options: OrdersOptions): OrdersModule {
+  const repo = createRepository(options.db);
   repo.seedInventoryIfEmpty({ ...INITIAL_STOCK });
 
   const service = createOrderService(repo, {
@@ -45,7 +47,6 @@ export function setupOrders(options: OrdersOptions = {}): OrdersModule {
     service,
     stop() {
       stopWatcher();
-      repo.close();
     },
   };
 }

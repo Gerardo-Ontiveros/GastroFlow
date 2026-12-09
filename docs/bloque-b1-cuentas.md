@@ -132,12 +132,14 @@ Se llama **patrón observador**: `orders/` no sabe quién lo escucha. Mañana ot
 | `orders/model.ts` | Se quitó `MENU` | Se mudó a `menu/catalog.ts` |
 | `orders/inventory.ts` | Un `import` | Ahora lee `MENU` de `@/menu/catalog` |
 | `orders/service.ts` | `onOrderCreated(listener)` y `getOrdersByTable(table)` | Ocupar mesas y leer los pedidos de una mesa |
-| `orders/repository.ts` | `findOrdersByTable(table)` (un `SELECT`) | Los pedidos entregados ya no están en memoria, solo en la base |
+| `orders/repository.ts` | `findOrdersByTable(table)` (un `SELECT`); recibe la conexión compartida en vez de abrir la suya | Leer los pedidos de una mesa; una sola conexión (sección 8) |
+| `orders/index.ts` | `setupOrders({ db })` en vez de `dbPath`; `stop()` ya no cierra la base | La conexión la abre y la cierra `src/index.ts` |
+| `db.ts` (nuevo) | `openDatabase()`: la conexión y el único `transaction()` | Lo comparten `orders/` y `billing/` |
 | `ws/server.ts` | `sendToWaiter` acepta un `role` opcional (por defecto `"watch"`) | Para avisar al **phone** de un mesero; las llamadas de Gerardo no cambian |
 | `types/index.ts` | Tipos `Table`, `Bill`, `BillLine`, `TableRequest`, `AcceptedTask` | Son tipos del protocolo, compartidos |
-| `index.ts` | `setupBilling(orders.service)` y `billing.stop()` | Arrancar y detener el módulo |
+| `index.ts` | Abre la base una vez y se la pasa a los dos módulos | Arrancar y detener todo en orden |
 
-Billing **no lee las tablas SQL de Gerardo**: pide los pedidos a su `OrderService`. Si él cambia cómo guarda los pedidos, mi código no se entera.
+Billing **no lee las tablas SQL de Gerardo**: comparte la **conexión**, pero pide los pedidos a su `OrderService`. Si él cambia cómo guarda los pedidos, mi código no se entera.
 
 ## 3. Máquina de estados de la mesa
 
@@ -462,7 +464,72 @@ Las únicas dos divisiones del cálculo (propina y por persona) **se redondean d
 
 ## 8. Tablas de SQLite
 
-Billing usa **el mismo archivo** que pedidos (`server/data/gastroflow.db`), pero con **su propia conexión** y **sus propias tablas**. Ninguna tabla de billing tiene llave foránea hacia `orders`: así cada módulo es dueño de su parte.
+### 8.1 Una sola conexión, tablas separadas
+
+Todo el servidor usa **un archivo** (`server/data/gastroflow.db`) y **una sola conexión** a él. La abre `src/db.ts`, y `src/index.ts` se la pasa a los dos módulos:
+
+```ts
+// src/index.ts
+const db = openDatabase(DB_PATH);                       // UNA conexión
+const orders = setupOrders({ db });
+const billing = setupBilling(orders.service, { db });   // la MISMA
+...
+db.close();                                             // al apagar, al final
+```
+
+```mermaid
+flowchart LR
+    IDX["src/index.ts<br/>abre y cierra"] --> DBTS["src/db.ts<br/>conexión + transaction"]
+    DBTS --> OREP["orders/repository.ts<br/>orders, order_items, inventory"]
+    DBTS --> BREP["billing/repository.ts<br/>dining_tables, bills, ..."]
+    OREP --> FILE[("gastroflow.db")]
+    BREP --> FILE
+```
+
+**Compartir la conexión no es compartir las tablas.** Cada repository sigue siendo el único que escribe SQL sobre **sus** tablas: billing jamás hace un `SELECT` sobre `orders`; le pide los pedidos al `OrderService` de Gerardo. Ninguna tabla de billing tiene llave foránea hacia `orders`.
+
+¿Por qué una sola conexión y no una por módulo?
+
+| | Una conexión por módulo | Una conexión compartida |
+|---|---|---|
+| Configuración (`PRAGMA foreign_keys`, carpeta `data/`) | Repetida en cada repository | En **un** lugar: `db.ts` |
+| `transaction()` | Copiada en cada repository | **Una** función |
+| Transacción que abarca a los dos módulos | Imposible: son conexiones distintas | Posible: es la misma |
+| Bloqueos de SQLite | Una conexión puede encontrar el archivo bloqueado por la otra (`SQLITE_BUSY`) | No hay "otra" conexión |
+| Cerrar al apagar | Cada módulo cierra la suya | La cierra **quien la abrió** (`index.ts`), al final |
+
+La regla de **quién la cierra** es importante: si `orders.stop()` cerrara la conexión, billing se quedaría usando una conexión cerrada (`statement has been finalized`). Por eso los módulos **no** la cierran; solo `index.ts` (y el smoke test, que hace lo mismo).
+
+### 8.2 Transacciones anidadas
+
+SQLite permite **una transacción a la vez por conexión**. Con dos conexiones eso no importaba; con una compartida sí: si una transacción de orders llamara a algo de billing que también abre una transacción, el segundo `BEGIN` fallaría con *cannot start a transaction within a transaction*.
+
+`db.ts` lo resuelve con un contador: si ya hay una transacción abierta, la llamada interna **se une** a la de afuera en vez de abrir otra.
+
+```ts
+transaction<T>(fn: () => T): T {
+  if (depth > 0) {             // ya hay una abierta: me uno a ella
+    depth++;
+    try { return fn(); } finally { depth--; }
+  }
+  connection.exec("BEGIN IMMEDIATE");
+  depth = 1;
+  try {
+    const result = fn();
+    connection.exec("COMMIT");      // solo la de AFUERA hace COMMIT...
+    return result;
+  } catch (error) {
+    connection.exec("ROLLBACK");    // ...o ROLLBACK de TODO, también lo de adentro
+    throw error;
+  } finally {
+    depth = 0;
+  }
+}
+```
+
+(El código real además rechaza callbacks `async`, igual que antes.) Hoy ningún flujo anida transacciones: `onOrderCreated` se llama **después** del `COMMIT` del pedido. El contador es una red de seguridad para el futuro. El caso 33 del smoke test lo comprueba: lo de adentro se guarda junto con lo de afuera, y un error deshace las dos cosas.
+
+### 8.3 Las tablas de billing
 
 ```mermaid
 erDiagram
@@ -536,7 +603,7 @@ erDiagram
 - `CHECK ((status = 'free') = (waiter_id IS NULL))` en las mesas.
 - Índice único parcial: una sola cuenta abierta por mesa.
 
-**Arranque:** `CREATE TABLE IF NOT EXISTS`, y si `dining_tables` está vacía, se siembran las 8 mesas libres. Para empezar limpio: `pnpm db:reset` (borra el archivo completo, también lo de billing).
+**Arranque:** `openDatabase` crea la carpeta y activa las llaves foráneas; cada repository corre su `CREATE TABLE IF NOT EXISTS` sobre esa conexión, y si `dining_tables` está vacía, se siembran las 8 mesas libres. Para empezar limpio: `pnpm db:reset` (borra el archivo completo, también lo de billing).
 
 ## 9. Recorrido del código
 
@@ -593,7 +660,18 @@ export function groupLines(orders: readonly Order[], priceOf: PriceOf): BillLine
 
 ### 9.4 `billing/repository.ts`
 
-Mismo estilo que el de Gerardo: `str()`/`num()` revisan el tipo de cada columna en ejecución, y `transaction()` hace `BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK` y **rechaza callbacks asíncronos**. Lo nuevo:
+Mismo estilo que el de Gerardo: `str()`/`num()` revisan el tipo de cada columna en ejecución. No abre ni cierra nada: recibe la conexión compartida y su `transaction` es la de `db.ts`:
+
+```ts
+export function createBillingRepository(database: Database): BillingRepository {
+  const db = database.connection;   // la MISMA que usa orders/
+  db.exec(SCHEMA);                  // solo SUS tablas
+  ...
+  return { transaction: (fn) => database.transaction(fn), ... };
+}
+```
+
+Lo nuevo:
 
 ```ts
 saveBill(bill, orderIds) {
@@ -641,8 +719,8 @@ if (!result.duplicate) {
 ### 9.7 `billing/index.ts` — `setupBilling`
 
 ```ts
-export function setupBilling(orders: OrdersSource, options: BillingOptions = {}): BillingModule {
-  const repo = createBillingRepository(options.dbPath ?? DB_PATH);
+export function setupBilling(orders: OrdersSource, options: BillingOptions): BillingModule {
+  const repo = createBillingRepository(options.db);   // la conexión compartida
   repo.seedTablesIfEmpty(TABLE_LAYOUT);
   const service = createBillingService(repo, orders, {
     onTableChanged: (table) => broadcast("phone", { type: "table:status", data: { table } }),
@@ -650,18 +728,19 @@ export function setupBilling(orders: OrdersSource, options: BillingOptions = {})
   registerBillingHandlers(service);
   addSyncContributor("billing", (client) => service.getSyncData(client));
   orders.onOrderCreated((order) => service.handleOrderCreated(order));
-  return { service, stop() { repo.close(); } };
+  return { service, stop() { /* la conexión la cierra index.ts */ } };
 }
 ```
 
 Y en `src/index.ts`:
 
 ```ts
-const orders = setupOrders();
-const billing = setupBilling(orders.service);
+const db = openDatabase(DB_PATH);
+const orders = setupOrders({ db });
+const billing = setupBilling(orders.service, { db });
 ```
 
-El orden importa: billing **necesita** el service de pedidos para suscribirse.
+El orden importa: primero la conexión, y billing **necesita** el service de pedidos para suscribirse.
 
 ## 10. Cómo probarlo
 
@@ -672,7 +751,7 @@ cd server
 pnpm test:smoke
 ```
 
-Necesitas **Node 22.13 o superior**: `node:sqlite` no existe en Node 20. Los casos 1 a 22 son los de Gerardo y siguen igual. Los nuevos:
+Necesitas **Node 22.13 o superior**: `node:sqlite` no existe en Node 20. Los casos 1 a 22 son los de Gerardo y siguen igual (el test ahora abre **una** conexión por arranque y se la pasa a los dos módulos, como `index.ts`). Los nuevos:
 
 | # | Qué comprueba |
 |---|---|
@@ -686,6 +765,7 @@ Necesitas **Node 22.13 o superior**: `node:sqlite` no existe en Node 20. Los cas
 | 30 | Roles equivocados en los 4 eventos → `FORBIDDEN` |
 | 31 | Propina / división fuera de rango → `INVALID_MESSAGE`; mesa 9 o sin pedidos → `NOT_FOUND` |
 | 32 | **Reinicio:** mesas, cuentas, solicitudes y tareas aceptadas sobreviven; los ids continúan |
+| 33 | **Conexión compartida:** una transacción anidada se une a la de afuera (se guardan y se deshacen juntas) |
 
 ### 10.2 Demostración manual en Postman
 
@@ -798,6 +878,8 @@ Prueba lo mismo desde **Watch 2**: `FORBIDDEN`.
 | `INVALID_MESSAGE` con `tipPercent` | Fuera de 0–30, decimal (`10.5`) o como texto (`"10"`) | Manda un entero |
 | `perPerson × splitBetween` no da el `total` exacto | Es a propósito: se redondea hacia arriba | Pueden sobrar hasta `splitBetween − 1` centavos, nunca faltar |
 | Una mesa sale `free` pero tiene pedidos de antes | La base se creó antes de billing (pedidos viejos sin mesa ocupada) | `pnpm db:reset` después de actualizar |
+| `database is not open` o `statement has been finalized` | Algún módulo cerró la conexión compartida, o se usó después de `db.close()` | Solo quien la abre la cierra (`index.ts`), y al final |
+| `cannot start a transaction within a transaction` | Se abrió un `BEGIN` a mano, fuera de `db.transaction` | Usa siempre `repo.transaction(...)`: se une a la de afuera |
 | `table:status` no llega al reloj | Es solo para phones | El reloj recibe `table:request` y `order:ready` |
 
 ## 12. Qué sigue: las apps de phone y reloj

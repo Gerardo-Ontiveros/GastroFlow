@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { WebSocket, type WebSocketServer } from "ws";
 import { inventory as INITIAL_STOCK } from "@/orders/model";
+import { openDatabase, type Database } from "@/db";
 import { setupOrders, type OrdersModule, type OrdersOptions } from "@/orders";
 import { setupBilling, type BillingModule } from "@/billing";
 import { broadcast, getClientCount, sendToWaiter, startServer } from "@/ws/server";
@@ -55,6 +56,7 @@ const ofType = (c: Conn, type: string): Message[] => c.received.filter((m) => m.
 // ===== Server lifecycle =====
 
 interface Run {
+  db: Database;
   wss: WebSocketServer;
   orders: OrdersModule;
   billing: BillingModule;
@@ -64,10 +66,13 @@ interface Run {
 let run: Run;
 let seq = 0;
 
-function startRun(options: OrdersOptions): void {
-  const orders = setupOrders(options);
-  const billing = setupBilling(orders.service, { dbPath: options.dbPath });
-  run = { wss: startServer(PORT), orders, billing, sockets: [] };
+/** Same wiring as src/index.ts: ONE connection, shared by orders and billing. */
+function startRun(options: Omit<OrdersOptions, "db"> & { dbPath: string }): void {
+  const { dbPath, ...ordersOptions } = options;
+  const db = openDatabase(dbPath);
+  const orders = setupOrders({ ...ordersOptions, db });
+  const billing = setupBilling(orders.service, { db });
+  run = { db, wss: startServer(PORT), orders, billing, sockets: [] };
 }
 
 async function stopRun(): Promise<void> {
@@ -75,6 +80,7 @@ async function stopRun(): Promise<void> {
   run.orders.stop();
   run.billing.stop();
   await new Promise<void>((resolve) => run.wss.close(() => resolve()));
+  run.db.close(); // the owner of the connection closes it, after everything else
   await sleep(50);
 }
 
@@ -615,6 +621,33 @@ await test("32. Restart with the same database -> tables, bills, requests and ta
   await waitFor(() => tableEvents(phone, 6).find((t) => t.status === "free"));
 });
 await stopRun();
+
+// ----- Shared connection (src/db.ts) -----
+await test("33. One shared connection: a nested transaction joins the outer one (commit and rollback together)", async () => {
+  const db = openDatabase(path.join(tmpDir, "shared.db"));
+  try {
+    db.connection.exec("CREATE TABLE t (n INTEGER)");
+    const count = (): unknown => db.connection.prepare("SELECT COUNT(*) AS n FROM t").get()?.n;
+    const insert = (): void => { db.connection.prepare("INSERT INTO t (n) VALUES (1)").run(); };
+
+    // A nested call (e.g. billing reacting inside an orders transaction) must NOT open a second BEGIN.
+    db.transaction(() => { insert(); db.transaction(insert); });
+    assert(count() === 2, `committed ${String(count())} rows, expected 2`);
+
+    let threw = false;
+    try {
+      db.transaction(() => { insert(); db.transaction(insert); throw new Error("boom"); });
+    } catch {
+      threw = true;
+    }
+    assert(threw && count() === 2, `after rollback there are ${String(count())} rows, expected 2`);
+
+    db.transaction(insert); // the connection is usable again after a rollback
+    assert(count() === 3, "a new transaction must work after a rollback");
+  } finally {
+    db.close();
+  }
+});
 
 fs.rmSync(tmpDir, { recursive: true, force: true });
 log(failed === 0 ? "\nAll tests passed" : `\n${failed} test(s) failed`);

@@ -1,6 +1,5 @@
-import fs from "node:fs";
-import path from "node:path";
-import { DatabaseSync, type StatementSync } from "node:sqlite";
+import type { StatementSync } from "node:sqlite";
+import type { Database } from "@/db";
 import type {
   AcceptedTask, Bill, BillLine, PaymentMethod, Table, TableRequest, TableRequestKind, TableStatus, TaskKind,
 } from "@/types";
@@ -9,7 +8,7 @@ import { formatId, REQUEST_KINDS, TABLE_STATUSES } from "@/billing/model";
 /**
  * The ONLY file of billing/ that contains SQL. Same rules as orders/repository.ts:
  * everything is synchronous, so a transaction can never be interrupted by another message.
- * It opens its own connection to the SAME database file that orders/ uses.
+ * It uses the connection SHARED with orders/ (src/db.ts), but only touches its own tables.
  */
 
 const SCHEMA = `
@@ -111,7 +110,7 @@ export interface StoredTableRequest extends TableRequest {
 }
 
 export interface BillingRepository {
-  /** Runs `fn` inside BEGIN/COMMIT (ROLLBACK if it throws). `fn` must be synchronous. */
+  /** Runs `fn` inside BEGIN/COMMIT (ROLLBACK if it throws). `fn` must be synchronous. See src/db.ts. */
   transaction<T>(fn: () => T): T;
 
   seedTablesIfEmpty(layout: ReadonlyArray<{ number: number; capacity: number }>): void;
@@ -137,14 +136,11 @@ export interface BillingRepository {
   findBillOrderIds(billId: string): string[];
   /** Ids of the orders of a table that are already in a PAID bill (closed orders). */
   findClosedOrderIds(table: number): Set<string>;
-
-  close(): void;
 }
 
-export function createBillingRepository(dbPath: string): BillingRepository {
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new DatabaseSync(dbPath);
-  db.exec("PRAGMA foreign_keys = ON");
+/** Uses the shared connection; it does not open or close it. */
+export function createBillingRepository(database: Database): BillingRepository {
+  const db = database.connection;
   db.exec(SCHEMA);
 
   const countTables = db.prepare("SELECT COUNT(*) AS n FROM dining_tables");
@@ -243,20 +239,7 @@ export function createBillingRepository(dbPath: string): BillingRepository {
   }
 
   return {
-    transaction<T>(fn: () => T): T {
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        const result = fn();
-        if (result instanceof Promise) {
-          throw new Error("transaction callback must be synchronous (no async/await)");
-        }
-        db.exec("COMMIT");
-        return result;
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-      }
-    },
+    transaction: (fn) => database.transaction(fn),
 
     seedTablesIfEmpty(layout) {
       if (num(countTables.get()?.n, "n") > 0) return;
@@ -353,8 +336,5 @@ export function createBillingRepository(dbPath: string): BillingRepository {
       return new Set(selectClosedOrders.all(table).map((row) => str(row.order_id, "order_id")));
     },
 
-    close() {
-      db.close();
-    },
   };
 }

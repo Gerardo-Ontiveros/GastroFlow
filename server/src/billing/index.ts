@@ -1,4 +1,4 @@
-import { DB_PATH } from "@/config";
+import type { Database } from "@/db";
 import { TABLE_LAYOUT } from "@/billing/model";
 import { createBillingRepository } from "@/billing/repository";
 import { createBillingService, type BillingService, type OrdersPort } from "@/billing/service";
@@ -7,7 +7,8 @@ import { addSyncContributor, broadcast } from "@/ws/server";
 import type { Order } from "@/types";
 
 export interface BillingOptions {
-  dbPath?: string;
+  /** The SAME connection that orders/ uses (src/db.ts). Billing never closes it. */
+  db: Database;
 }
 
 /** What billing needs from the orders module: read orders and hear about new ones. */
@@ -17,13 +18,13 @@ export interface OrdersSource extends OrdersPort {
 
 export interface BillingModule {
   service: BillingService;
-  /** Closes the database connection. */
+  /** Nothing to release today (no timers, shared connection); kept so index.ts treats modules alike. */
   stop(): void;
 }
 
 /** Wires the whole billing block: database, service, handlers, sync and the order listener. */
-export function setupBilling(orders: OrdersSource, options: BillingOptions = {}): BillingModule {
-  const repo = createBillingRepository(options.dbPath ?? DB_PATH);
+export function setupBilling(orders: OrdersSource, options: BillingOptions): BillingModule {
+  const repo = createBillingRepository(options.db);
   repo.seedTablesIfEmpty(TABLE_LAYOUT);
 
   const service = createBillingService(repo, orders, {
@@ -37,7 +38,7 @@ export function setupBilling(orders: OrdersSource, options: BillingOptions = {})
   return {
     service,
     stop() {
-      repo.close();
+      // The shared connection is closed by its owner (src/index.ts).
     },
   };
 }
