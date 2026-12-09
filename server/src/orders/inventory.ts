@@ -1,4 +1,4 @@
-import { MENU } from "@/orders/model";
+import { MENU } from "@/menu/catalog";
 import type { Dish } from "@/types";
 
 export type Stock = Record<string, number>;

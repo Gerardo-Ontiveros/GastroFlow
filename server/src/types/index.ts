@@ -43,6 +43,64 @@ export interface Dish {
   available: boolean;
 }
 
+// ===== Tables =====
+export type TableStatus = "free" | "occupied" | "awaiting_bill";
+
+export interface Table {
+  number: number;
+  capacity: number;
+  status: TableStatus;
+  /** Waiter that serves the table; null while it is free. */
+  waiterId: string | null;
+}
+
+export type TableRequestKind = "bill" | "waiter" | "cutlery" | "other";
+
+export interface TableRequest {
+  tableRequestId: string;
+  table: number;
+  kind: TableRequestKind;
+  note: string;
+}
+
+// ===== Tasks =====
+export type TaskKind = "order" | "request";
+
+/** What the phone receives when the watch accepts a task (task:accepted, Server -> Phone). */
+export interface AcceptedTask {
+  kind: TaskKind;
+  id: string;
+  table: number;
+  waiterId: string;
+  acceptedAt: number;
+}
+
+// ===== Bills =====
+export type PaymentMethod = "cash" | "card";
+
+export interface BillLine {
+  description: string;
+  quantity: number;
+  unitPrice: number; // cents
+  amount: number; // cents
+}
+
+export interface Bill {
+  id: string;
+  table: number;
+  lines: BillLine[];
+  subtotal: number; // cents
+  tip: number; // cents
+  total: number; // cents
+  perPerson: number; // cents, rounded UP to the cent
+  tipPercent: number;
+  splitBetween: number;
+  paid: boolean;
+  method: PaymentMethod | null;
+  createdAt: number;
+  paidAt: number | null;
+}
+
 // ===== Protocol =====
 export type Role = "phone" | "watch" | "tv";
 

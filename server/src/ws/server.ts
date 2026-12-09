@@ -59,10 +59,13 @@ export function broadcastAll(message: Message): void {
   for (const ws of clients.keys()) send(ws, message);
 }
 
-/** Sends a message only to the watches that belong to the given waiter. */
-export function sendToWaiter(waiterId: string, message: Message): void {
+/**
+ * Sends a message only to the devices of the given waiter with the given role.
+ * By default to their watches; billing uses role "phone" to reach their phones.
+ */
+export function sendToWaiter(waiterId: string, message: Message, role: Role = "watch"): void {
   for (const [ws, client] of clients) {
-    if (client.role === "watch" && client.waiterId === waiterId) {
+    if (client.role === role && client.waiterId === waiterId) {
       send(ws, message);
     }
   }

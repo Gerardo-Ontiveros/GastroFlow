@@ -17,6 +17,9 @@ export interface OrderEvents {
   onDepletedChanged(dishIds: string[]): void;
 }
 
+/** Called once for every NEW order (not for a repeated clientOrderId). */
+export type OrderCreatedListener = (order: Order) => void;
+
 export interface OrderService {
   createOrder(waiterId: string, input: NewOrderInput): OrderResult;
   changeStatus(orderId: string, next: OrderStatus): OrderResult;
@@ -24,6 +27,10 @@ export interface OrderService {
   confirmDelivery(waiterId: string, orderId: string): OrderResult;
   getOrder(orderId: string): Order | undefined;
   getPreparingOrders(): Order[];
+  /** Every order of a table (any status), oldest first. Used by billing. */
+  getOrdersByTable(table: number): Order[];
+  /** Subscribes to new orders. Used by billing to occupy tables. */
+  onOrderCreated(listener: OrderCreatedListener): void;
   getSyncData(client: Client): Partial<SyncData>;
   getStock(): Stock;
   /** Upserts stock levels (restock / tests) and re-announces availability if it changed. */
@@ -40,6 +47,8 @@ export function createOrderService(
   /** Active orders (pending / preparing / ready), loaded from SQLite at startup. */
   const active = new Map<string, Order>();
   for (const order of repo.loadActiveOrders()) active.set(order.id, order);
+
+  const createdListeners: OrderCreatedListener[] = [];
 
   let lastUnavailable = unavailableDishIds(repo.getStock());
 
@@ -99,6 +108,14 @@ export function createOrderService(
     if (result.ok && !result.duplicate) {
       track(result.order);
       refreshAvailability();
+      for (const listener of createdListeners) {
+        // A bug in a listener must not turn a saved order into an error for the phone.
+        try {
+          listener(result.order);
+        } catch (error) {
+          console.error("[orders] onOrderCreated listener threw:", error);
+        }
+      }
     }
     return result;
   }
@@ -152,6 +169,10 @@ export function createOrderService(
     confirmDelivery,
     getOrder,
     getPreparingOrders: () => [...active.values()].filter((o) => o.status === "preparing"),
+    getOrdersByTable: (table) => repo.findOrdersByTable(table),
+    onOrderCreated(listener) {
+      createdListeners.push(listener);
+    },
     getSyncData,
     getStock: () => repo.getStock(),
     setStock(entries) {

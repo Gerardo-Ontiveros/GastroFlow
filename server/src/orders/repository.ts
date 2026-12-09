@@ -1,6 +1,4 @@
-import fs from "node:fs";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { Database } from "@/db";
 import type { Order, OrderItem, OrderStatus, Priority } from "@/types";
 import type { Stock } from "@/orders/inventory";
 
@@ -55,7 +53,7 @@ function numOrNull(value: unknown, column: string): number | null {
 }
 
 export interface Repository {
-  /** Runs `fn` inside BEGIN/COMMIT (ROLLBACK if it throws). `fn` must be synchronous. */
+  /** Runs `fn` inside BEGIN/COMMIT (ROLLBACK if it throws). `fn` must be synchronous. See src/db.ts. */
   transaction<T>(fn: () => T): T;
   getStock(): Stock;
   /** Sets the quantity of each given ingredient (creates it if missing). */
@@ -70,13 +68,13 @@ export interface Repository {
   findOrderById(id: string): Order | undefined;
   findOrderByClientOrderId(clientOrderId: string): Order | undefined;
   loadActiveOrders(): Order[];
-  close(): void;
+  /** Every order of a table (any status), oldest first. */
+  findOrdersByTable(table: number): Order[];
 }
 
-export function createRepository(dbPath: string): Repository {
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new DatabaseSync(dbPath);
-  db.exec("PRAGMA foreign_keys = ON");
+/** Uses the shared connection (src/db.ts); it does not open or close it. */
+export function createRepository(database: Database): Repository {
+  const db = database.connection;
   db.exec(SCHEMA);
 
   const selectStock = db.prepare("SELECT ingredient, quantity FROM inventory");
@@ -104,6 +102,7 @@ export function createRepository(dbPath: string): Repository {
   const selectActive = db.prepare(
     "SELECT * FROM orders WHERE status IN ('pending', 'preparing', 'ready') ORDER BY seq",
   );
+  const selectByTable = db.prepare("SELECT * FROM orders WHERE table_number = ? ORDER BY seq");
   const selectItems = db.prepare(
     "SELECT dish_id, name, quantity, notes FROM order_items WHERE order_id = ? ORDER BY position",
   );
@@ -145,20 +144,7 @@ export function createRepository(dbPath: string): Repository {
   }
 
   return {
-    transaction<T>(fn: () => T): T {
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        const result = fn();
-        if (result instanceof Promise) {
-          throw new Error("transaction callback must be synchronous (no async/await)");
-        }
-        db.exec("COMMIT");
-        return result;
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-      }
-    },
+    transaction: (fn) => database.transaction(fn),
 
     getStock,
 
@@ -215,8 +201,9 @@ export function createRepository(dbPath: string): Repository {
       return selectActive.all().map(toOrder);
     },
 
-    close() {
-      db.close();
+    findOrdersByTable(table) {
+      return selectByTable.all(table).map(toOrder);
     },
+
   };
 }
