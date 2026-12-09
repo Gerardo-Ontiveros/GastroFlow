@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Only for the launch window and the launcher icon. The app uses ui/theme/Color.kt. -->
+    <color name="negro">#000000</color>
+    <color name="achiote">#D9623B</color>
+    <color name="masa">#F3EADF</color>
+</resources>

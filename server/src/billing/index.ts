@@ -3,7 +3,7 @@ import { TABLE_LAYOUT } from "@/billing/model";
 import { createBillingRepository } from "@/billing/repository";
 import { createBillingService, type BillingService, type OrdersPort } from "@/billing/service";
 import { registerBillingHandlers } from "@/billing/handlers";
-import { addSyncContributor, broadcast } from "@/ws/server";
+import { addSyncContributor, broadcast, sendToWaiter } from "@/ws/server";
 import type { Order } from "@/types";
 
 export interface BillingOptions {
@@ -28,7 +28,14 @@ export function setupBilling(orders: OrdersSource, options: BillingOptions): Bil
   repo.seedTablesIfEmpty(TABLE_LAYOUT);
 
   const service = createBillingService(repo, orders, {
-    onTableChanged: (table) => broadcast("phone", { type: "table:status", data: { table } }),
+    onTableChanged: (table, previousWaiterId) => {
+      const message = { type: "table:status", data: { table } };
+      broadcast("phone", message);
+      // Also the watch of the waiter who serves the table, or who served it if it was just
+      // freed: a paid table closes its pending requests on that watch.
+      const waiterId = table.waiterId ?? previousWaiterId;
+      if (waiterId !== null) sendToWaiter(waiterId, message);
+    },
   });
 
   registerBillingHandlers(service);

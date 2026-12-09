@@ -27,6 +27,7 @@ Desde `docs/tools/`:
 node build.mjs ../paso-2-websocket.md ../paso-2-websocket.pdf
 node build.mjs ../bloque-2-pedidos.md ../bloque-2-pedidos.pdf
 node build.mjs ../bloque-b1-cuentas.md ../bloque-b1-cuentas.pdf
+node build.mjs ../bloque-b3-reloj.md ../bloque-b3-reloj.pdf
 ```
 
 Con otro navegador:
@@ -47,6 +48,9 @@ Opciones (opcionales): `--badge "Texto sobre el título"` y `--meta "Texto al pi
 - Diagramas: bloques ` ```mermaid `. Se renderizan a imagen con Mermaid CLI.
   Evita `<` y `>` dentro de las etiquetas de los nodos (usa palabras).
 - Código: bloques con lenguaje (` ```ts `, ` ```json `, ` ```bash `) para el resaltado.
+- Imágenes: `![texto](img/carpeta/archivo.png)` o `<img src="img/...">`, con la ruta **relativa
+  al `.md`**. Se incrustan en el PDF; si un archivo no existe, la generación falla y dice cuál.
+  Para una galería de capturas: `<div class="shots"><figure><img src="..."><figcaption>…</figcaption></figure>…</div>`.
 
 ## Cómo funciona (por si algo falla)
 

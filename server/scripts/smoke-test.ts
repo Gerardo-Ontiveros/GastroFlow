@@ -30,6 +30,9 @@ interface SyncPayload {
   orders: Order[];
   tables: Table[];
   menu?: Dish[];
+  serverTime: number;
+  tableRequests?: TableRequest[];
+  acceptedTasks?: AcceptedTask[];
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -437,8 +440,10 @@ await test("24. table:request reaches ONLY the watch of the table's waiter; bill
   // phoneB (waiter-2) asks, but table 5 is served by waiter-1: watchA must get it.
   const reply = await request(phoneB, "table:request", { table: 5, kind: "cutlery", note: "2 forks" });
   assert(reply.type === "ack", `got ${JSON.stringify(reply)}`);
-  const expected: TableRequest = { tableRequestId: "tr-0001", table: 5, kind: "cutlery", note: "2 forks" };
-  assert(same((reply.data as { tableRequest: TableRequest }).tableRequest, expected), `ack ${JSON.stringify(reply.data)}`);
+  const acked = (reply.data as { tableRequest: TableRequest }).tableRequest;
+  assert(typeof acked.createdAt === "number", `createdAt missing: ${JSON.stringify(acked)}`);
+  const expected: TableRequest = { tableRequestId: "tr-0001", table: 5, kind: "cutlery", note: "2 forks", createdAt: acked.createdAt };
+  assert(same(acked, expected), `ack ${JSON.stringify(reply.data)}`);
   const got = await waitFor(() => ofType(watchA, "table:request")[0]);
   assert(same(got.data, expected) && got.requestId === undefined, `watch got ${JSON.stringify(got)}`);
 
@@ -622,8 +627,77 @@ await test("32. Restart with the same database -> tables, bills, requests and ta
 });
 await stopRun();
 
+// ----- Watch: its sync rebuilds the task list; it hears about other watches and paid tables -----
+startRun({ dbPath: path.join(tmpDir, "watch.db") });
+plentyOfStock();
+const tvW = await join("tv", "tv-w");
+const phoneW = await join("phone", "phone-w", "waiter-1");
+const watchW1 = await join("watch", "watch-w1", "waiter-1");
+const watchW2 = await join("watch", "watch-w2", "waiter-1"); // a second watch of the SAME waiter
+const watchOther = await join("watch", "watch-w3", "waiter-2");
+let readyOrder: Order | undefined;
+
+await test("33. Every sync has serverTime; only the watch gets tableRequests and acceptedTasks", async () => {
+  for (const c of [tvW, phoneW, watchW1]) {
+    assert(typeof c.sync.serverTime === "number" && Math.abs(c.sync.serverTime - Date.now()) < 5000, `serverTime ${c.sync.serverTime}`);
+  }
+  assert(same(watchW1.sync.tableRequests, []) && same(watchW1.sync.acceptedTasks, []), "a new watch starts empty");
+  assert(phoneW.sync.tableRequests === undefined && tvW.sync.acceptedTasks === undefined, "only the watch gets tasks");
+});
+
+await test("34. task:accepted reaches the OTHER watches of the waiter, not the sender; the sync keeps what is pending", async () => {
+  assert((await sendOrder(phoneW, [item("quesadilla")], { table: 3 })).type === "ack", "order");
+  await waitFor(() => tableEvents(watchW1, 3).find((t) => t.status === "occupied"));
+  await request(phoneW, "table:request", { table: 3, kind: "cutlery" }); // tr-0001
+  await request(phoneW, "table:request", { table: 3, kind: "bill" }); // tr-0002
+  readyOrder = orderOf(await sendOrder(phoneW, [item("quesadilla")], { table: 3 }));
+  await request(tvW, "order:status", { orderId: readyOrder.id, status: "preparing" });
+  await request(tvW, "order:status", { orderId: readyOrder.id, status: "ready" });
+
+  assert((await request(watchW1, "task:accepted", { kind: "order", id: readyOrder.id })).type === "ack", "accept order");
+  assert((await request(watchW1, "task:accepted", { kind: "request", id: "tr-0001" })).type === "ack", "accept tr-0001");
+  await waitFor(() => ofType(watchW2, "task:accepted").find((m) => taskOf(m).id === "tr-0001"));
+  await sleep(100);
+  assert(ofType(watchW2, "task:accepted").length === 2, `watch 2 got ${ofType(watchW2, "task:accepted").length}`);
+  assert(ofType(watchW1, "task:accepted").length === 0, "the watch that accepted must not get its own notice");
+  assert(ofType(watchOther, "task:accepted").length === 0, "another waiter's watch was notified");
+  assert(ofType(phoneW, "task:accepted").length === 2, "the phone keeps getting the notice");
+  await request(watchW2, "task:accepted", { kind: "request", id: "tr-0001" }); // resend from watch 2
+  await sleep(100);
+  assert(ofType(watchW1, "task:accepted").length === 0, "a resend must not notify again");
+
+  const restarted = await join("watch", "watch-w1-again", "waiter-1");
+  const pending = restarted.sync.tableRequests ?? [];
+  assert(same(pending.map((r) => r.tableRequestId), ["tr-0002"]), `pending ${JSON.stringify(pending)}`);
+  assert(pending[0]?.kind === "bill" && typeof pending[0]?.createdAt === "number", "the request comes complete");
+  const accepted = restarted.sync.acceptedTasks ?? [];
+  assert(same(accepted.map((t) => t.id), [readyOrder.id]) && accepted[0]?.kind === "order", `accepted ${JSON.stringify(accepted)}`);
+  assert(same((await join("watch", "w2-sync", "waiter-2")).sync.tableRequests, []), "waiter-2 has no requests");
+
+  assert((await request(watchW1, "delivery:confirmed", { orderId: readyOrder.id })).type === "ack", "deliver");
+  assert(same((await join("watch", "after-delivery", "waiter-1")).sync.acceptedTasks, []), "a delivered order is no longer a task");
+});
+
+await test("35. table:status reaches the table's watch; paying closes its pending requests", async () => {
+  const bill = billOf(await request(phoneW, "bill:create", { table: 3 }));
+  assert((await request(phoneW, "bill:paid", { billId: bill.id, method: "cash" })).type === "ack", "pay");
+  for (const watch of [watchW1, watchW2]) {
+    const freed = await waitFor(() => tableEvents(watch, 3).find((t) => t.status === "free"));
+    assert(freed.waiterId === null, "a free table has no waiter");
+  }
+  assert(tableEvents(watchOther, 3).length === 0, "another waiter's watch got table:status");
+  assert(same((await join("watch", "after-pay", "waiter-1")).sync.tableRequests, []), "the paid table's request is closed");
+
+  // New customers: a request made AFTER the payment is pending again.
+  assert((await sendOrder(phoneW, [item("quesadilla")], { table: 3 })).type === "ack", "new order");
+  await request(phoneW, "table:request", { table: 3, kind: "waiter" }); // tr-0003
+  const fresh = (await join("watch", "after-new", "waiter-1")).sync.tableRequests ?? [];
+  assert(same(fresh.map((r) => r.tableRequestId), ["tr-0003"]), `fresh ${JSON.stringify(fresh)}`);
+});
+await stopRun();
+
 // ----- Shared connection (src/db.ts) -----
-await test("33. One shared connection: a nested transaction joins the outer one (commit and rollback together)", async () => {
+await test("36. One shared connection: a nested transaction joins the outer one (commit and rollback together)", async () => {
   const db = openDatabase(path.join(tmpDir, "shared.db"));
   try {
     db.connection.exec("CREATE TABLE t (n INTEGER)");

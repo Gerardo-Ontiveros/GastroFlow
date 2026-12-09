@@ -106,7 +106,6 @@ function paymentMethod(value: unknown): PaymentMethod | null {
 /** A table request as stored: what the watch receives plus who it went to. */
 export interface StoredTableRequest extends TableRequest {
   waiterId: string;
-  createdAt: number;
 }
 
 export interface BillingRepository {
@@ -122,9 +121,16 @@ export interface BillingRepository {
   nextRequestId(): string;
   insertRequest(request: StoredTableRequest): void;
   findRequest(id: string): StoredTableRequest | undefined;
+  /**
+   * Requests sent to this waiter that are still pending: nobody accepted them and the table
+   * was not paid after they were made (paying closes them). Oldest first.
+   */
+  listPendingRequests(waiterId: string): StoredTableRequest[];
 
   findAcceptedTask(kind: TaskKind, id: string): AcceptedTask | undefined;
   insertAcceptedTask(task: AcceptedTask): void;
+  /** Tasks of one kind accepted by this waiter, oldest first. */
+  listAcceptedTasks(waiterId: string, kind: TaskKind): AcceptedTask[];
 
   /** Next consecutive id, e.g. "b-0001". */
   nextBillId(): string;
@@ -157,10 +163,20 @@ export function createBillingRepository(database: Database): BillingRepository {
       "VALUES (?, ?, ?, ?, ?, ?, ?)",
   );
   const selectRequest = db.prepare("SELECT * FROM table_requests WHERE id = ?");
+  const selectPendingRequests = db.prepare(
+    "SELECT r.* FROM table_requests r WHERE r.waiter_id = ? " +
+      "AND NOT EXISTS (SELECT 1 FROM accepted_tasks a WHERE a.kind = 'request' AND a.task_id = r.id) " +
+      "AND NOT EXISTS (SELECT 1 FROM bills b WHERE b.table_number = r.table_number AND b.paid = 1 " +
+      "AND b.paid_at >= r.created_at) " +
+      "ORDER BY r.seq",
+  );
 
   const selectAccepted = db.prepare("SELECT * FROM accepted_tasks WHERE kind = ? AND task_id = ?");
   const insertAcceptedRow = db.prepare(
     "INSERT INTO accepted_tasks (kind, task_id, table_number, waiter_id, accepted_at) VALUES (?, ?, ?, ?, ?)",
+  );
+  const selectAcceptedByWaiter = db.prepare(
+    "SELECT * FROM accepted_tasks WHERE waiter_id = ? AND kind = ? ORDER BY accepted_at, task_id",
   );
 
   const maxBillSeq = db.prepare("SELECT COALESCE(MAX(seq), 0) AS n FROM bills");
@@ -206,6 +222,16 @@ export function createBillingRepository(database: Database): BillingRepository {
       note: str(row.note, "note"),
       waiterId: str(row.waiter_id, "waiter_id"),
       createdAt: num(row.created_at, "created_at"),
+    };
+  }
+
+  function toAcceptedTask(kind: TaskKind, row: Record<string, unknown>): AcceptedTask {
+    return {
+      kind,
+      id: str(row.task_id, "task_id"),
+      table: num(row.table_number, "table_number"),
+      waiterId: str(row.waiter_id, "waiter_id"),
+      acceptedAt: num(row.accepted_at, "accepted_at"),
     };
   }
 
@@ -276,16 +302,17 @@ export function createBillingRepository(database: Database): BillingRepository {
       return row ? toRequest(row) : undefined;
     },
 
+    listPendingRequests(waiterId) {
+      return selectPendingRequests.all(waiterId).map(toRequest);
+    },
+
     findAcceptedTask(kind, id) {
       const row = selectAccepted.get(kind, id);
-      if (!row) return undefined;
-      return {
-        kind,
-        id,
-        table: num(row.table_number, "table_number"),
-        waiterId: str(row.waiter_id, "waiter_id"),
-        acceptedAt: num(row.accepted_at, "accepted_at"),
-      };
+      return row ? toAcceptedTask(kind, row) : undefined;
+    },
+
+    listAcceptedTasks(waiterId, kind) {
+      return selectAcceptedByWaiter.all(waiterId, kind).map((row) => toAcceptedTask(kind, row));
     },
 
     insertAcceptedTask(task) {

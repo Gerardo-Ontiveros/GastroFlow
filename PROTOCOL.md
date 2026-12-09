@@ -31,6 +31,16 @@ Si algo cambia aquí, se avisa al otro antes de programarlo.
 > 6. **`bill:create`**: `tipPercent` (0–30, por defecto 0) y `splitBetween` (1–10, por defecto 1). Si la mesa ya tiene una cuenta abierta, se **recalcula con el mismo `id`**. `perPerson` se redondea **hacia arriba** al centavo.
 > 7. **`bill:paid`**: el `ack` trae `data.bill` pagada. Cuenta ya pagada o **desactualizada** (llegó o se canceló un pedido después del `bill:create`) → `INVALID_TRANSITION`; hay que mandar `bill:create` otra vez.
 
+> ### Cambios del bloque B3 (reloj)
+>
+> Solo se **agregaron** campos y destinatarios; ningún mensaje existente cambió de forma. Un cliente que no conoce los campos nuevos los ignora.
+>
+> 1. **`sync` trae `serverTime`** (para todos): la hora del servidor al armar el `sync`, para que cada dispositivo corrija su propio reloj. Ver sección 3.
+> 2. **`sync` del reloj trae `tableRequests` y `acceptedTasks`**: las solicitudes de mesa **pendientes** de su mesero y los pedidos que ya aceptó y siguen `ready`. Así el reloj reconstruye su lista tras reiniciarse o reconectarse. Ver sección 3.
+> 3. **`TableRequest` trae `createdAt`** (en el `ack` al phone, en `table:request` al reloj y en el `sync`). Ver modelo en la sección 5.
+> 4. **`task:accepted` también llega a los demás relojes del mismo mesero** (no al que lo aceptó), con la misma forma que el aviso al phone. Así una solicitud aceptada en un reloj desaparece de los otros. Ver sección 4.
+> 5. **`table:status` también llega al reloj del mesero de la mesa**; cuando la mesa se libera, al reloj de quien la atendía. **Pagar una mesa cierra sus solicitudes pendientes**: ya no vuelven en el `sync`. Ver sección 4.
+
 ---
 
 ## 1. Conexión
@@ -112,7 +122,7 @@ Cada dispositivo, al abrir el WebSocket, dice quién es:
 - `role`: `"phone"` | `"watch"` | `"tv"`
 - `waiterId`: obligatorio para `phone` y `watch`, así el servidor sabe a qué reloj avisar. La TV no lo manda.
 
-El servidor responde con el estado actual para que la pantalla no arranque vacía (`tables` y `menu` solo llegan llenos al phone):
+El servidor responde con el estado actual para que la pantalla no arranque vacía (`tables` y `menu` solo llegan llenos al phone; `tableRequests` y `acceptedTasks` solo al watch):
 
 ```json
 {
@@ -121,10 +131,17 @@ El servidor responde con el estado actual para que la pantalla no arranque vací
   "data": {
     "orders": [ /* Order[] activos */ ],
     "tables": [ /* Table[] */ ],
-    "menu":   [ /* Dish[] (solo phone) */ ]
+    "menu":   [ /* Dish[] (solo phone) */ ],
+    "serverTime": 1733700950000,
+    "tableRequests": [ /* TableRequest[] pendientes (solo watch) */ ],
+    "acceptedTasks": [ /* AcceptedTask[] de pedidos ready ya aceptados (solo watch) */ ]
   }
 }
 ```
+
+- `serverTime`: hora del servidor (ms) al armar el `sync`. Con ella un dispositivo calcula cuánto se desfasa su reloj y convierte `readyAt`, `createdAt`, etc. a su propia hora.
+- `tableRequests` (watch): las solicitudes que se mandaron a **ese mesero** y siguen pendientes: nadie las aceptó (`task:accepted`) y la mesa **no se pagó** después de pedirlas. De la más vieja a la más nueva.
+- `acceptedTasks` (watch): las tareas `kind: "order"` que ese mesero aceptó y cuyo pedido sigue `ready` (va "en camino"). Un pedido entregado ya no aparece.
 
 ---
 
@@ -137,10 +154,10 @@ El servidor responde con el estado actual para que la pantalla no arranque vací
 | `order:new` | Phone → Server → TV | A |
 | `order:status` | TV → Server → Phone y Watch | A |
 | `order:ready` | Server → Watch del mesero | A |
-| `task:accepted` | Watch → Server → Phone | B |
+| `task:accepted` | Watch → Server → Phone y los otros Watch del mesero | B |
 | `delivery:confirmed` | Watch → Server → Phone y TV | B |
 | `table:request` | Phone → Server → Watch | B |
-| `table:status` | Server → Phones | B |
+| `table:status` | Server → Phones y Watch del mesero de la mesa | B |
 | `bill:create` | Phone → Server → Phone | B |
 | `bill:paid` | Phone → Server → Phones | B |
 | `inventory:depleted` | Server → Phones | A |
@@ -235,7 +252,7 @@ Reglas:
 
 Respuesta al reloj: `ack` con `data.task` (un `AcceptedTask`).
 
-El servidor avisa a los **phones del mismo mesero** con el mismo `type`:
+El servidor avisa a los **phones del mismo mesero** y a sus **otros relojes** (no al que la aceptó, que ya tiene el `ack`) con el mismo `type`:
 
 ```json
 {
@@ -245,6 +262,8 @@ El servidor avisa a los **phones del mismo mesero** con el mismo `type`:
   }
 }
 ```
+
+Un reloj que recibe este aviso quita la solicitud de su lista (o marca el pedido "en camino"): otro reloj del mismo mesero ya la atendió.
 
 ---
 
@@ -276,23 +295,27 @@ El servidor pasa el pedido a `delivered` y avisa con `order:status` a todos.
 - `note`: opcional, hasta 200 caracteres (por defecto `""`).
 - `kind: "bill"` además pasa la mesa de `occupied` a `awaiting_bill`.
 
-Respuesta al phone: `ack` con `data.tableRequest`. Errores: mesa inexistente → `NOT_FOUND`; mesa `free` → `INVALID_TRANSITION`.
+Respuesta al phone: `ack` con `data.tableRequest` (un `TableRequest`). Errores: mesa inexistente → `NOT_FOUND`; mesa `free` → `INVALID_TRANSITION`.
 
-Solo el **reloj del mesero de esa mesa** recibe lo mismo, más un id propio de la solicitud (`tableRequestId`, consecutivo `tr-0001`, `tr-0002`, ...):
+Solo el **reloj del mesero de esa mesa** recibe lo mismo, más un id propio de la solicitud (`tableRequestId`, consecutivo `tr-0001`, `tr-0002`, ...) y la hora del servidor en que se pidió (`createdAt`):
 
 ```json
-{ "type": "table:request", "data": { "tableRequestId": "tr-0002", "table": 4, "kind": "bill", "note": "" } }
+{ "type": "table:request", "data": { "tableRequestId": "tr-0002", "table": 4, "kind": "bill", "note": "", "createdAt": 1733700240000 } }
 ```
+
+La solicitud queda **pendiente** hasta que el reloj la acepta (`task:accepted`) o se paga la mesa (`bill:paid`). Las pendientes vuelven en el `sync` del reloj.
 
 ---
 
-### `table:status`: Server → Phones
+### `table:status`: Server → Phones y Watch
 
 ```json
 { "type": "table:status", "data": { "table": { "number": 4, "capacity": 4, "status": "awaiting_bill", "waiterId": "waiter-1" } } }
 ```
 
 Se manda a **todos los phones** cada vez que una mesa cambia de estado: el primer `order:new` de una mesa `free` (→ `occupied`, con el `waiterId` de ese pedido), `table:request` con `kind: "bill"` o `bill:create` (→ `awaiting_bill`) y `bill:paid` (→ `free`, `waiterId: null`). Trae el `Table` completo.
+
+También le llega a los **relojes del mesero de esa mesa**. Cuando la mesa pasa a `free` (ya no tiene `waiterId`), le llega al reloj del mesero que **la atendía**: para el reloj, `free` significa "se pagó", y quita las solicitudes pendientes de esa mesa (el servidor también las cierra).
 
 ---
 
@@ -480,6 +503,15 @@ free ──► occupied ──► awaiting_bill ──► free
 
 - Todo el dinero en **centavos** (enteros).
 - `method`: `null` hasta que se paga; luego `"cash"` | `"card"`. `paidAt`: `null` hasta que se paga.
+
+### TableRequest
+
+```json
+{ "tableRequestId": "tr-0002", "table": 4, "kind": "bill", "note": "", "createdAt": 1733700240000 }
+```
+
+- `kind`: `"bill"` | `"waiter"` | `"cutlery"` | `"other"`. `note`: hasta 200 caracteres, `""` si no hay.
+- `createdAt`: hora del servidor en que el phone la pidió.
 
 ### AcceptedTask
 
