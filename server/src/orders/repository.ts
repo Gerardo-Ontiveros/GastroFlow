@@ -70,6 +70,8 @@ export interface Repository {
   findOrderById(id: string): Order | undefined;
   findOrderByClientOrderId(clientOrderId: string): Order | undefined;
   loadActiveOrders(): Order[];
+  /** Every order of a table (any status), oldest first. */
+  findOrdersByTable(table: number): Order[];
   close(): void;
 }
 
@@ -104,6 +106,7 @@ export function createRepository(dbPath: string): Repository {
   const selectActive = db.prepare(
     "SELECT * FROM orders WHERE status IN ('pending', 'preparing', 'ready') ORDER BY seq",
   );
+  const selectByTable = db.prepare("SELECT * FROM orders WHERE table_number = ? ORDER BY seq");
   const selectItems = db.prepare(
     "SELECT dish_id, name, quantity, notes FROM order_items WHERE order_id = ? ORDER BY position",
   );
@@ -213,6 +216,10 @@ export function createRepository(dbPath: string): Repository {
 
     loadActiveOrders() {
       return selectActive.all().map(toOrder);
+    },
+
+    findOrdersByTable(table) {
+      return selectByTable.all(table).map(toOrder);
     },
 
     close() {

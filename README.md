@@ -22,7 +22,8 @@ restaurant/
 ├── server/              ← Node + TypeScript
 │   └── src/
 │       ├── orders/      ← pedidos, cola, inventario, temporizadores (A)
-│       ├── billing/     ← cuentas, mesas, catálogo (B)
+│       ├── billing/     ← cuentas, mesas, solicitudes y tareas (B)
+│       ├── menu/        ← catálogo de platillos (B)
 │       └── types/       ← tipos compartidos del protocolo
 ├── apps/
 │   ├── tv/              ← proyecto de Android Studio (A)

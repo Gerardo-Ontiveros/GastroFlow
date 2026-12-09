@@ -26,6 +26,7 @@ Desde `docs/tools/`:
 ```bash
 node build.mjs ../paso-2-websocket.md ../paso-2-websocket.pdf
 node build.mjs ../bloque-2-pedidos.md ../bloque-2-pedidos.pdf
+node build.mjs ../bloque-b1-cuentas.md ../bloque-b1-cuentas.pdf
 ```
 
 Con otro navegador:

@@ -19,6 +19,18 @@ Si algo cambia aquí, se avisa al otro antes de programarlo.
 > 2. **Nuevo código de error `FORBIDDEN`**: el rol que mandó el mensaje no tiene permiso para ese evento. Ver sección 2.
 > 3. **`inventory:depleted` manda la lista COMPLETA** de platillos no disponibles, no solo los nuevos. El teléfono debe **reemplazar** su lista con ella (una lista vacía significa "todo disponible").
 
+> ### Cambios del bloque B1 (mesas y cuentas)
+>
+> Solo se **agregó** contenido o se **precisó** lo que no estaba definido; ningún mensaje existente cambió de forma.
+>
+> 1. **Nuevo mensaje `task:accepted` Server → Phone**: cuando el reloj acepta una tarea, los phones **del mismo mesero** reciben `{ "task": AcceptedTask }`. Usa el mismo `type` que el mensaje del reloj (igual que `order:new` y `order:status`). Ver sección 4.
+> 2. **`task:accepted` (Watch → Server)**: solo el mesero dueño puede aceptar (`FORBIDDEN`); un pedido solo se acepta si está `ready` (`INVALID_TRANSITION`); reenviarlo responde `ack` otra vez sin volver a avisar al phone.
+> 3. **`table:request`**: `note` es opcional (por defecto `""`). El `ack` trae `data.tableRequest`. Mesa inexistente → `NOT_FOUND`; mesa `free` → `INVALID_TRANSITION` (no hay mesero a quien avisar). `kind: "bill"` pasa la mesa a `awaiting_bill`.
+> 4. **`Table.waiterId` es `null`** cuando la mesa está `free`. Las mesas son 8 fijas (1–8). El `sync` trae `tables` **solo para phones** (reloj y TV reciben `[]`).
+> 5. **`Bill` tiene campos nuevos**: `tipPercent`, `splitBetween`, `method`, `createdAt`, `paidAt`. Ver modelo en la sección 5.
+> 6. **`bill:create`**: `tipPercent` (0–30, por defecto 0) y `splitBetween` (1–10, por defecto 1). Si la mesa ya tiene una cuenta abierta, se **recalcula con el mismo `id`**. `perPerson` se redondea **hacia arriba** al centavo.
+> 7. **`bill:paid`**: el `ack` trae `data.bill` pagada. Cuenta ya pagada o **desactualizada** (llegó o se canceló un pedido después del `bill:create`) → `INVALID_TRANSITION`; hay que mandar `bill:create` otra vez.
+
 ---
 
 ## 1. Conexión
@@ -100,7 +112,7 @@ Cada dispositivo, al abrir el WebSocket, dice quién es:
 - `role`: `"phone"` | `"watch"` | `"tv"`
 - `waiterId`: obligatorio para `phone` y `watch`, así el servidor sabe a qué reloj avisar. La TV no lo manda.
 
-El servidor responde con el estado actual para que la pantalla no arranque vacía:
+El servidor responde con el estado actual para que la pantalla no arranque vacía (`tables` y `menu` solo llegan llenos al phone):
 
 ```json
 {
@@ -213,6 +225,26 @@ El mesero acepta ir por el pedido o atender la solicitud:
 ```
 
 - `kind`: `"order"` | `"request"`
+- `id`: el `orderId` (`o-0007`) o el `tableRequestId` (`tr-0002`).
+
+Reglas:
+
+- Solo el **mesero dueño** puede aceptar: el del pedido, o el de la mesa al que se mandó la solicitud. Otro → `FORBIDDEN`.
+- Un pedido solo se acepta si está `ready`; si no → `INVALID_TRANSITION`. Id inexistente → `NOT_FOUND`.
+- Si el reloj **reenvía** una tarea ya aceptada, recibe `ack` con la misma tarea y el phone **no** recibe un segundo aviso.
+
+Respuesta al reloj: `ack` con `data.task` (un `AcceptedTask`).
+
+El servidor avisa a los **phones del mismo mesero** con el mismo `type`:
+
+```json
+{
+  "type": "task:accepted",
+  "data": {
+    "task": { "kind": "request", "id": "tr-0002", "table": 4, "waiterId": "waiter-1", "acceptedAt": 1733700300000 }
+  }
+}
+```
 
 ---
 
@@ -241,8 +273,12 @@ El servidor pasa el pedido a `delivered` y avisa con `order:status` a todos.
 ```
 
 - `kind`: `"bill"` | `"waiter"` | `"cutlery"` | `"other"`
+- `note`: opcional, hasta 200 caracteres (por defecto `""`).
+- `kind: "bill"` además pasa la mesa de `occupied` a `awaiting_bill`.
 
-El reloj recibe lo mismo, más un `requestId` propio de la solicitud (`tableRequestId`):
+Respuesta al phone: `ack` con `data.tableRequest`. Errores: mesa inexistente → `NOT_FOUND`; mesa `free` → `INVALID_TRANSITION`.
+
+Solo el **reloj del mesero de esa mesa** recibe lo mismo, más un id propio de la solicitud (`tableRequestId`, consecutivo `tr-0001`, `tr-0002`, ...):
 
 ```json
 { "type": "table:request", "data": { "tableRequestId": "tr-0002", "table": 4, "kind": "bill", "note": "" } }
@@ -253,8 +289,10 @@ El reloj recibe lo mismo, más un `requestId` propio de la solicitud (`tableRequ
 ### `table:status`: Server → Phones
 
 ```json
-{ "type": "table:status", "data": { "table": { "number": 4, "status": "awaiting_bill", "waiterId": "waiter-1" } } }
+{ "type": "table:status", "data": { "table": { "number": 4, "capacity": 4, "status": "awaiting_bill", "waiterId": "waiter-1" } } }
 ```
+
+Se manda a **todos los phones** cada vez que una mesa cambia de estado: el primer `order:new` de una mesa `free` (→ `occupied`, con el `waiterId` de ese pedido), `table:request` con `kind: "bill"` o `bill:create` (→ `awaiting_bill`) y `bill:paid` (→ `free`, `waiterId: null`). Trae el `Table` completo.
 
 ---
 
@@ -286,11 +324,24 @@ Respuesta:
       "tip": 2850,
       "total": 31350,
       "perPerson": 15675,
-      "paid": false
+      "tipPercent": 10,
+      "splitBetween": 2,
+      "paid": false,
+      "method": null,
+      "createdAt": 1733700600000,
+      "paidAt": null
     }
   }
 }
 ```
+
+- `tipPercent`: entero de 0 a 30 (por defecto 0). `splitBetween`: entero de 1 a 10 (por defecto 1).
+- Entran los pedidos de la mesa que **no** están `cancelled` y que **no** pertenecen a una cuenta ya pagada.
+- Las líneas se agrupan por **platillo + notas** (`description` = nombre, más las notas entre paréntesis).
+- `tip` = `subtotal × tipPercent / 100` redondeado al centavo; `perPerson` = `total / splitBetween` redondeado **hacia arriba**.
+- Si la mesa ya tiene una cuenta **abierta**, se **recalcula** y conserva su `id`: nunca hay dos cuentas abiertas para una mesa.
+- La mesa pasa a `awaiting_bill` (y se manda `table:status`).
+- Errores: mesa inexistente o sin pedidos → `NOT_FOUND`.
 
 ---
 
@@ -306,7 +357,15 @@ Respuesta:
 
 - `method`: `"cash"` | `"card"` (cobro simulado)
 
-El servidor libera la mesa y manda `table:status` a todos los teléfonos.
+Respuesta: `ack` con `data.bill` (ya con `paid: true`, `method` y `paidAt`).
+
+El servidor libera la mesa (`free`) y manda `table:status` a todos los teléfonos. Los pedidos de esa cuenta quedan **cerrados**: los siguientes clientes de la mesa empiezan de cero.
+
+Errores:
+
+- Cuenta inexistente → `NOT_FOUND`.
+- Cuenta ya pagada → `INVALID_TRANSITION`.
+- Cuenta **desactualizada** (después del `bill:create` llegó un pedido nuevo o se canceló uno) → `INVALID_TRANSITION`. Manda `bill:create` otra vez y paga la cuenta nueva.
 
 ---
 
@@ -392,6 +451,41 @@ pending ──► preparing ──► ready ──► delivered
 ```
 
 - `status`: `"free"` | `"occupied"` | `"awaiting_bill"`
+- `waiterId`: el mesero que atiende la mesa; `null` cuando está `free`.
+- Son **8 mesas fijas**, números 1 a 8: capacidad 2 (mesas 1–2), 4 (mesas 3–6) y 6 (mesas 7–8).
+
+```
+free ──► occupied ──► awaiting_bill ──► free
+```
+
+### Bill
+
+```json
+{
+  "id": "b-0003",
+  "table": 4,
+  "lines": [ { "description": "Burger (no onion)", "quantity": 2, "unitPrice": 12000, "amount": 24000 } ],
+  "subtotal": 24000,
+  "tip": 2400,
+  "total": 26400,
+  "perPerson": 13200,
+  "tipPercent": 10,
+  "splitBetween": 2,
+  "paid": false,
+  "method": null,
+  "createdAt": 1733700600000,
+  "paidAt": null
+}
+```
+
+- Todo el dinero en **centavos** (enteros).
+- `method`: `null` hasta que se paga; luego `"cash"` | `"card"`. `paidAt`: `null` hasta que se paga.
+
+### AcceptedTask
+
+```json
+{ "kind": "order", "id": "o-0007", "table": 4, "waiterId": "waiter-1", "acceptedAt": 1733700300000 }
+```
 
 ---
 
