@@ -1,22 +1,35 @@
 import { WebSocketServer, WebSocket } from "ws";
-import { MENU } from "@/orders/model";
-import type { ErrorCode, Message, RegisterData, Role } from "@/types";
-
-interface Client {
-  role: Role;
-  deviceId: string;
-  waiterId?: string;
-}
+import type { Client, ErrorCode, Message, RegisterData, Role } from "@/types";
+import { isObject } from "@/util/guards";
 
 const ROLES: readonly Role[] = ["phone", "watch", "tv"];
 
-/** Registered clients. Exported only so tests can inspect it. */
-export const clients = new Map<WebSocket, Client>();
+/** Registered clients. Private: the rest of the code uses the functions below. */
+const clients = new Map<WebSocket, Client>();
+
+/** How many devices are registered right now. */
+export function getClientCount(): number {
+  return clients.size;
+}
+
+/** Data of a registered socket, or undefined if it has not registered. */
+export function getClient(ws: WebSocket): Client | undefined {
+  return clients.get(ws);
+}
+
+// ===== Sending =====
 
 /** Sends a message to ONE socket, only if the connection is open. */
 export function send(ws: WebSocket, message: Message): void {
   if (ws.readyState !== WebSocket.OPEN) return;
   ws.send(JSON.stringify(message));
+}
+
+/** Sends an `ack` (see PROTOCOL.md, section 2). `extra` is merged into `data`. */
+export function sendAck(ws: WebSocket, requestId?: string, extra: Record<string, unknown> = {}): void {
+  const reply: Message = { type: "ack", data: { ok: true, ...extra } };
+  if (requestId !== undefined) reply.requestId = requestId;
+  send(ws, reply);
 }
 
 /** Sends an `error` message (see PROTOCOL.md, section 2). */
@@ -41,6 +54,11 @@ export function broadcast(role: Role, message: Message): void {
   }
 }
 
+/** Sends a message to every registered client, whatever its role. */
+export function broadcastAll(message: Message): void {
+  for (const ws of clients.keys()) send(ws, message);
+}
+
 /** Sends a message only to the watches that belong to the given waiter. */
 export function sendToWaiter(waiterId: string, message: Message): void {
   for (const [ws, client] of clients) {
@@ -50,9 +68,49 @@ export function sendToWaiter(waiterId: string, message: Message): void {
   }
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+// ===== Handler router =====
+
+/** What a handler receives: the socket, WHO sent it (already registered) and the message. */
+export interface HandlerContext {
+  ws: WebSocket;
+  client: Client;
+  msg: Message;
 }
+
+export type Handler = (ctx: HandlerContext) => void;
+
+const handlers = new Map<string, Handler>();
+
+/**
+ * Registers the function that handles messages of a given `type`.
+ * Registering the same type again replaces the previous handler.
+ */
+export function registerHandler(type: string, handler: Handler): void {
+  handlers.set(type, handler);
+}
+
+// ===== Sync =====
+
+/** Parts of the `sync` message. Each module contributes the parts it owns. */
+export interface SyncData {
+  orders: unknown[];
+  tables: unknown[];
+  menu?: unknown[];
+}
+
+export type SyncContributor = (client: Client) => Partial<SyncData>;
+
+const syncContributors = new Map<string, SyncContributor>();
+
+/**
+ * Registers a function that fills part of the `sync` sent right after `register`.
+ * `name` identifies the module (e.g. "orders"); registering it again replaces it.
+ */
+export function addSyncContributor(name: string, contributor: SyncContributor): void {
+  syncContributors.set(name, contributor);
+}
+
+// ===== Parsing =====
 
 /** Parses raw text into a Message, or returns null if it is not a valid one. */
 function parse(raw: string): Message | null {
@@ -105,15 +163,27 @@ function handleRegister(ws: WebSocket, msg: Message): void {
   clients.set(ws, reg);
   console.log(`[ws] registered role=${reg.role} deviceId=${reg.deviceId}`);
 
-  // Orders and tables are empty until later steps.
-  const data = {
-    orders: [],
-    tables: [],
-    ...(reg.role === "phone" ? { menu: MENU } : {}),
-  };
+  const data: SyncData = { orders: [], tables: [] };
+  for (const contribute of syncContributors.values()) Object.assign(data, contribute(reg));
+
   const reply: Message = { type: "sync", data };
   if (msg.requestId !== undefined) reply.requestId = msg.requestId;
   send(ws, reply);
+}
+
+function dispatch(ws: WebSocket, client: Client, msg: Message): void {
+  const handler = handlers.get(msg.type);
+  if (!handler) {
+    sendError(ws, "INVALID_MESSAGE", `Unknown message type: ${msg.type}`, msg.requestId);
+    return;
+  }
+  try {
+    handler({ ws, client, msg });
+  } catch (error) {
+    // A bug in one handler must never take the whole server down.
+    console.error(`[ws] handler for ${msg.type} threw:`, error);
+    sendError(ws, "INVALID_MESSAGE", "Could not process the message", msg.requestId);
+  }
 }
 
 /** Starts the WebSocket server and returns it so callers can close it. */
@@ -138,12 +208,13 @@ export function startServer(port: number): WebSocketServer {
         return;
       }
 
-      if (!clients.has(ws)) {
+      const client = clients.get(ws);
+      if (!client) {
         sendError(ws, "NOT_REGISTERED", "Send register first", msg.requestId);
         return;
       }
 
-      // order:new, order:status, ... will be wired here in steps 3 to 7.
+      dispatch(ws, client, msg);
     });
 
     ws.on("close", () => {

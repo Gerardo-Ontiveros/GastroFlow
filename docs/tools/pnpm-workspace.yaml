@@ -1,0 +1,4 @@
+allowBuilds:
+  puppeteer: false
+minimumReleaseAgeExclude:
+  - marked@18.4.1

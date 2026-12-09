@@ -1,0 +1,1 @@
+{ "theme": "base", "flowchart": { "wrappingWidth": 520, "rankSpacing": 28, "nodeSpacing": 24, "padding": 8 }, "themeVariables": { "fontFamily": "Segoe UI, Arial", "fontSize": "16px", "primaryColor": "#fff3e6", "primaryBorderColor": "#e8590c", "primaryTextColor": "#212529", "lineColor": "#495057", "secondaryColor": "#e7f5ff", "tertiaryColor": "#f8f9fa" } }

@@ -10,3 +10,5 @@ local.properties
 .idea/
 *.apk
 captures/
+# SQLite database (local data)
+server/data/
