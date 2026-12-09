@@ -1,5 +1,6 @@
 package com.gastroflow.watch.domain
 
+import com.gastroflow.watch.data.protocol.AcceptedTask
 import com.gastroflow.watch.data.protocol.Order
 import com.gastroflow.watch.data.protocol.OrderReadyData
 import com.gastroflow.watch.data.protocol.OrderStatus
@@ -47,8 +48,18 @@ sealed interface TaskEvent {
     /** A new session (another waiter, or the first start): nothing of the previous one applies. */
     data class SessionStarted(val waiterId: String) : TaskEvent
 
-    /** The `sync` after registering: the waiter's active orders. Rebuilds the order tasks. */
-    data class Synced(val orders: List<Order>, val now: Long) : TaskEvent
+    /**
+     * The `sync` after registering. Rebuilds the order tasks from [orders] and, when the server
+     * sends them, the requests from [tableRequests] and the "en camino" flags from [acceptedTasks].
+     * [serverTime] turns server timestamps into watch time. The three are null from an older server.
+     */
+    data class Synced(
+        val orders: List<Order>,
+        val now: Long,
+        val serverTime: Long? = null,
+        val tableRequests: List<TableRequest>? = null,
+        val acceptedTasks: List<AcceptedTask>? = null,
+    ) : TaskEvent
 
     data class OrderReady(val data: OrderReadyData, val now: Long) : TaskEvent
 
@@ -57,8 +68,11 @@ sealed interface TaskEvent {
 
     data class TableRequested(val request: TableRequest, val now: Long) : TaskEvent
 
-    /** The `ack` of `task:accepted`. */
+    /** The `ack` of `task:accepted`, or the notice that another watch of this waiter accepted it. */
     data class Accepted(val kind: TaskKind, val id: String) : TaskEvent
+
+    /** `table:status` free: the table was paid, so its pending requests are closed. */
+    data class TableFreed(val table: Int) : TaskEvent
 
     /** The `ack` of `delivery:confirmed`. */
     data class Delivered(val orderId: String) : TaskEvent
@@ -70,17 +84,26 @@ fun reduce(state: TaskState, event: TaskEvent): TaskState = when (event) {
         if (event.waiterId == state.waiterId) state else TaskState(waiterId = event.waiterId)
 
     is TaskEvent.Synced -> {
-        // The sync carries orders only: order tasks are rebuilt from it, requests are kept
-        // (the server does not send them again). "Accepted" survives if the order is still ready.
+        // Server timestamps become watch time with the offset between the two clocks (0 if the
+        // server does not say its time). Never in the future: a task cannot be "in -1 min".
+        val offset = event.serverTime?.let { it - event.now } ?: 0L
+        fun local(serverMillis: Long?): Long = if (serverMillis == null) event.now else minOf(serverMillis - offset, event.now)
+
         val previous = state.tasks.associateBy { it.key }
+        val acceptedOrders = event.acceptedTasks.orEmpty().filter { it.kind == TaskKind.ORDER }.map { it.id }.toSet()
         val orders = event.orders
             .filter { it.status == OrderStatus.READY && it.waiterId == state.waiterId }
             .map { order ->
                 val old = previous[taskKey(TaskKind.ORDER, order.id)]
-                old?.copy(table = order.table, summary = summaryOf(order))
-                    ?: orderTask(order, since = minOf(order.readyAt ?: event.now, event.now))
+                val task = old?.copy(table = order.table, summary = summaryOf(order)) ?: orderTask(order, since = local(order.readyAt))
+                // "En camino" if this watch accepted it, or if the server says it was accepted (e.g. before a restart).
+                task.copy(accepted = task.accepted || order.id in acceptedOrders)
             }
-        val requests = state.tasks.filter { it.kind == TaskKind.REQUEST }
+        // The server's pending list wins (it knows what was accepted elsewhere or paid). An older
+        // server does not send it: then the requests this watch already had are kept.
+        val requests = event.tableRequests
+            ?.map { previous[taskKey(TaskKind.REQUEST, it.tableRequestId)] ?: requestTask(it, since = local(it.createdAt)) }
+            ?: state.tasks.filter { it.kind == TaskKind.REQUEST }
         state.copy(tasks = (orders + requests).sortedBy { it.since })
     }
 
@@ -109,16 +132,12 @@ fun reduce(state: TaskState, event: TaskEvent): TaskState = when (event) {
     is TaskEvent.TableRequested -> {
         val request = event.request
         val key = taskKey(TaskKind.REQUEST, request.tableRequestId)
-        if (state.find(key) != null) {
-            state
-        } else {
-            state.add(
-                WatchTask(
-                    TaskKind.REQUEST, request.tableRequestId, request.table,
-                    summary = request.note.trim(), request = request.kind, since = event.now,
-                ),
-            )
-        }
+        if (state.find(key) != null) state else state.add(requestTask(request, since = event.now))
+    }
+
+    is TaskEvent.TableFreed -> {
+        val closed = state.tasks.filter { it.kind == TaskKind.REQUEST && it.table == event.table }
+        if (closed.isEmpty()) state else state.copy(tasks = state.tasks - closed.toSet())
     }
 
     is TaskEvent.Accepted -> {
@@ -145,6 +164,11 @@ fun newTasks(before: TaskState, after: TaskState): List<WatchTask> {
 
 private fun orderTask(order: Order, since: Long) =
     WatchTask(TaskKind.ORDER, order.id, order.table, summaryOf(order), since = since)
+
+private fun requestTask(request: TableRequest, since: Long) = WatchTask(
+    TaskKind.REQUEST, request.tableRequestId, request.table,
+    summary = request.note.trim(), request = request.kind, since = since,
+)
 
 private fun TaskState.add(task: WatchTask) = copy(tasks = (tasks + task).sortedBy { it.since })
 

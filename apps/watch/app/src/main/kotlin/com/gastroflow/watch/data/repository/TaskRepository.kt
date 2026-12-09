@@ -3,6 +3,7 @@ package com.gastroflow.watch.data.repository
 import com.gastroflow.watch.data.protocol.DeliveryConfirmedData
 import com.gastroflow.watch.data.protocol.ProtocolCodec
 import com.gastroflow.watch.data.protocol.ServerMessage
+import com.gastroflow.watch.data.protocol.TableStatus
 import com.gastroflow.watch.data.protocol.TaskAcceptedData
 import com.gastroflow.watch.data.protocol.TaskKind
 import com.gastroflow.watch.data.ws.ConnectionState
@@ -85,10 +86,17 @@ class TaskRepository(
     private fun apply(message: ServerMessage) {
         val now = clock()
         val event = when (message) {
-            is ServerMessage.Sync -> TaskEvent.Synced(message.data.orders, now)
+            is ServerMessage.Sync -> with(message.data) {
+                TaskEvent.Synced(orders, now, serverTime, tableRequests, acceptedTasks)
+            }
             is ServerMessage.OrderReady -> TaskEvent.OrderReady(message.data, now)
             is ServerMessage.OrderStatusChanged -> TaskEvent.OrderChanged(message.order, now)
             is ServerMessage.TableRequested -> TaskEvent.TableRequested(message.request, now)
+            // Another watch of this waiter took it: it leaves this list too (or becomes "en camino").
+            is ServerMessage.TaskTaken ->
+                if (message.task.waiterId == _state.value.waiterId) TaskEvent.Accepted(message.task.kind, message.task.id) else return
+            is ServerMessage.TableChanged ->
+                if (message.table.status == TableStatus.FREE) TaskEvent.TableFreed(message.table.number) else return
             else -> return
         }
         applyEvent(event)

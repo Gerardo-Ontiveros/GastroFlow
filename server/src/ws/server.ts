@@ -62,10 +62,11 @@ export function broadcastAll(message: Message): void {
 /**
  * Sends a message only to the devices of the given waiter with the given role.
  * By default to their watches; billing uses role "phone" to reach their phones.
+ * `except`: a socket that must not get it (e.g. the watch that caused the notice).
  */
-export function sendToWaiter(waiterId: string, message: Message, role: Role = "watch"): void {
+export function sendToWaiter(waiterId: string, message: Message, role: Role = "watch", except?: WebSocket): void {
   for (const [ws, client] of clients) {
-    if (client.role === role && client.waiterId === waiterId) {
+    if (ws !== except && client.role === role && client.waiterId === waiterId) {
       send(ws, message);
     }
   }
@@ -99,6 +100,12 @@ export interface SyncData {
   orders: unknown[];
   tables: unknown[];
   menu?: unknown[];
+  /** Server clock when the sync was built, so a device can correct its own clock. */
+  serverTime: number;
+  /** Watch only: the pending table requests of its waiter. */
+  tableRequests?: unknown[];
+  /** Watch only: orders of its waiter that were accepted and are still ready ("on the way"). */
+  acceptedTasks?: unknown[];
 }
 
 export type SyncContributor = (client: Client) => Partial<SyncData>;
@@ -166,7 +173,7 @@ function handleRegister(ws: WebSocket, msg: Message): void {
   clients.set(ws, reg);
   console.log(`[ws] registered role=${reg.role} deviceId=${reg.deviceId}`);
 
-  const data: SyncData = { orders: [], tables: [] };
+  const data: SyncData = { orders: [], tables: [], serverTime: Date.now() };
   for (const contribute of syncContributors.values()) Object.assign(data, contribute(reg));
 
   const reply: Message = { type: "sync", data };

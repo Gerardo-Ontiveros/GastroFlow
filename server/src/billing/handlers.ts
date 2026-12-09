@@ -45,9 +45,12 @@ export function registerBillingHandlers(service: BillingService): void {
       return;
     }
     sendAck(ws, msg.requestId, { task: result.task });
-    // The phone(s) of the SAME waiter learn that the task is taken. Not repeated on a resend.
+    // The phone(s) and the OTHER watches of the same waiter learn that the task is taken
+    // (a second watch removes it from its list). Not repeated on a resend.
     if (!result.duplicate) {
-      sendToWaiter(client.waiterId, { type: "task:accepted", data: { task: result.task } }, "phone");
+      const notice = { type: "task:accepted", data: { task: result.task } };
+      sendToWaiter(client.waiterId, notice, "phone");
+      sendToWaiter(client.waiterId, notice, "watch", ws);
     }
   });
 

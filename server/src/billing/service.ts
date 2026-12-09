@@ -23,8 +23,11 @@ export interface OrdersPort {
 }
 
 export interface BillingEvents {
-  /** Called after every change of status (or waiter) of a table, once it is saved. */
-  onTableChanged(table: Table): void;
+  /**
+   * Called after every change of status (or waiter) of a table, once it is saved.
+   * `previousWaiterId`: who served it before the change (a table that was just freed has none now).
+   */
+  onTableChanged(table: Table, previousWaiterId: string | null): void;
 }
 
 export interface BillingService {
@@ -37,6 +40,10 @@ export interface BillingService {
   getTables(): Table[];
   getSyncData(client: Client): Partial<SyncData>;
 }
+
+/** The request as devices see it (without the internal waiterId). */
+const publicRequest = ({ tableRequestId, table, kind, note, createdAt }: TableRequest): TableRequest =>
+  ({ tableRequestId, table, kind, note, createdAt });
 
 const sameIds = (a: readonly string[], b: readonly string[]): boolean =>
   a.length === b.length && [...a].sort().join(",") === [...b].sort().join(",");
@@ -75,7 +82,7 @@ export function createBillingService(
     // Tables 9+ do not exist; an already occupied table keeps its first waiter.
     if (!table || table.status !== "free") return;
     const changed = repo.transaction(() => moveTable(table, "occupied", order.waiterId));
-    if (changed) events.onTableChanged(changed);
+    if (changed) events.onTableChanged(changed, table.waiterId);
   }
 
   function createTableRequest(input: TableRequestInput): RequestResult {
@@ -98,15 +105,9 @@ export function createBillingService(
       repo.insertRequest(stored);
       // Asking for the bill also moves the table (occupied -> awaiting_bill).
       const moved = input.kind === "bill" ? moveTable(table, "awaiting_bill", waiterId) : undefined;
-      const request: TableRequest = {
-        tableRequestId: stored.tableRequestId,
-        table: stored.table,
-        kind: stored.kind,
-        note: stored.note,
-      };
-      return { request, changed: moved };
+      return { request: publicRequest(stored), changed: moved };
     });
-    if (changed) events.onTableChanged(changed);
+    if (changed) events.onTableChanged(changed, table.waiterId);
     return { ok: true, request, waiterId };
   }
 
@@ -172,7 +173,7 @@ export function createBillingService(
       repo.saveBill(bill, covered.map((order) => order.id));
       return { bill, changed: moveTable(table, "awaiting_bill", table.waiterId) };
     });
-    if (changed) events.onTableChanged(changed);
+    if (changed) events.onTableChanged(changed, table.waiterId);
     return { ok: true, bill };
   }
 
@@ -187,14 +188,14 @@ export function createBillingService(
       return fail("INVALID_TRANSITION", `Bill ${bill.id} is outdated: send bill:create again`);
     }
 
-    const { paid, changed } = repo.transaction(() => {
+    const { paid, changed, previousWaiterId } = repo.transaction(() => {
       const paid: Bill = { ...bill, paid: true, method: input.method, paidAt: now() };
-      repo.saveBill(paid, current); // its orders are now closed
+      repo.saveBill(paid, current); // its orders, and its pending table requests, are now closed
       const table = repo.findTable(bill.table);
       const changed = table && table.status !== "free" ? moveTable(table, "free", null) : undefined;
-      return { paid, changed };
+      return { paid, changed, previousWaiterId: table?.waiterId ?? null };
     });
-    if (changed) events.onTableChanged(changed);
+    if (changed) events.onTableChanged(changed, previousWaiterId);
     return { ok: true, bill: paid };
   }
 
@@ -205,6 +206,18 @@ export function createBillingService(
     createBill,
     payBill,
     getTables: () => repo.listTables(),
-    getSyncData: (client) => (client.role === "phone" ? { tables: repo.listTables() } : {}),
+    getSyncData(client) {
+      if (client.role === "phone") return { tables: repo.listTables() };
+      if (client.role !== "watch" || client.waiterId === undefined) return {};
+      // The watch rebuilds its list from these after a restart or a reconnection.
+      const waiterId = client.waiterId;
+      return {
+        tableRequests: repo.listPendingRequests(waiterId).map(publicRequest),
+        // An accepted order stays a task ("on the way") until it is delivered.
+        acceptedTasks: repo
+          .listAcceptedTasks(waiterId, "order")
+          .filter((task) => orders.getOrder(task.id)?.status === "ready"),
+      };
+    },
   };
 }

@@ -160,4 +160,34 @@ class TaskRepositoryTest {
         runBlocking { withTimeout(3000) { while (buzzes.size < 3) kotlinx.coroutines.delay(10) } }
         assertEquals("only o-0008 is new", "o-0008", buzzes.last().single().id)
     }
+
+    @Test
+    fun `after a restart the sync brings back the pending requests and en camino`() {
+        server.syncData = """{"orders":[${orderJson()}],"tables":[],"serverTime":1000,
+            "tableRequests":[{"tableRequestId":"tr-0002","table":4,"kind":"bill","note":"","createdAt":900}],
+            "acceptedTasks":[{"kind":"order","id":"o-0007","table":4,"waiterId":"waiter-1","acceptedAt":950}]}"""
+        connect()
+        val state = awaitState { it.tasks.size == 2 }
+        assertTrue(state.find(orderKey)!!.accepted)
+        assertEquals(900, state.find(requestKey)!!.since)
+        runBlocking { withTimeout(3000) { while (buzzes.isEmpty()) kotlinx.coroutines.delay(10) } }
+        assertEquals("one batch, one buzz", 1, buzzes.size)
+    }
+
+    @Test
+    fun `another watch accepting the request or the table being paid removes it, without buzzing`() {
+        connect()
+        awaitState { it.tasks.size == 1 }
+        server.push("""{"type":"table:request","data":{"tableRequestId":"tr-0002","table":4,"kind":"waiter","note":""}}""")
+        server.push("""{"type":"table:request","data":{"tableRequestId":"tr-0003","table":6,"kind":"bill","note":""}}""")
+        awaitState { it.tasks.size == 3 }
+        runBlocking { withTimeout(3000) { while (buzzes.size < 3) kotlinx.coroutines.delay(10) } }
+
+        server.push("""{"type":"task:accepted","data":{"task":{"kind":"request","id":"tr-0002","table":4,"waiterId":"waiter-1","acceptedAt":1}}}""")
+        awaitState { it.find(requestKey) == null }
+        server.push("""{"type":"table:status","data":{"table":{"number":6,"capacity":6,"status":"free","waiterId":null}}}""")
+        val state = awaitState { it.tasks.size == 1 }
+        assertEquals(listOf(orderKey), state.tasks.map { it.key })
+        assertEquals("nothing new, nothing buzzes", 3, buzzes.size)
+    }
 }

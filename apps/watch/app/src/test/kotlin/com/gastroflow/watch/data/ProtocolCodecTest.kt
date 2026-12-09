@@ -5,6 +5,7 @@ import com.gastroflow.watch.data.protocol.OrderStatus
 import com.gastroflow.watch.data.protocol.ProtocolCodec
 import com.gastroflow.watch.data.protocol.ServerMessage
 import com.gastroflow.watch.data.protocol.TableRequestKind
+import com.gastroflow.watch.data.protocol.TableStatus
 import com.gastroflow.watch.data.protocol.TaskAcceptedData
 import com.gastroflow.watch.data.protocol.TaskKind
 import com.gastroflow.watch.orderJson
@@ -119,7 +120,7 @@ class ProtocolCodecTest {
 
     @Test
     fun `messages for other devices are ignored, garbage is null`() {
-        assertEquals("table:status", decode<ServerMessage.Ignored>("""{"type":"table:status","data":{}}""").type)
+        assertEquals("inventory:depleted", decode<ServerMessage.Ignored>("""{"type":"inventory:depleted","data":{}}""").type)
         assertEquals("order:new", decode<ServerMessage.Ignored>("""{"type":"order:new","data":{}}""").type)
         assertNull(ProtocolCodec.decode("not json"))
         assertNull(ProtocolCodec.decode("""{"type":"order:ready","data":{"table":4}}""")) // no orderId
@@ -132,6 +133,43 @@ class ProtocolCodecTest {
             """{"type":"order:ready","data":{"orderId":"o-1","table":3,"summary":"1× Pozole","priority":"high"}}""",
         )
         assertEquals(3, ready.data.table)
+    }
+
+    @Test
+    fun `the watch sync brings server time, pending requests and accepted orders`() {
+        val sync = decode<ServerMessage.Sync>(
+            """{"type":"sync","data":{"orders":[${orderJson()}],"tables":[],"serverTime":1733700950000,
+               "tableRequests":[{"tableRequestId":"tr-0002","table":4,"kind":"bill","note":"","createdAt":1733700940000}],
+               "acceptedTasks":[{"kind":"order","id":"o-0007","table":4,"waiterId":"waiter-1","acceptedAt":1733700945000}]}}""",
+        )
+        assertEquals(1_733_700_950_000, sync.data.serverTime)
+        val request = sync.data.tableRequests!!.single()
+        assertEquals("tr-0002", request.tableRequestId)
+        assertEquals(1_733_700_940_000, request.createdAt)
+        assertEquals("o-0007", sync.data.acceptedTasks!!.single().id)
+    }
+
+    @Test
+    fun `a sync from an older server leaves the new fields null`() {
+        val sync = decode<ServerMessage.Sync>("""{"type":"sync","data":{"orders":[],"tables":[]}}""")
+        assertNull(sync.data.serverTime)
+        assertNull(sync.data.tableRequests)
+        assertNull(sync.data.acceptedTasks)
+    }
+
+    @Test
+    fun `task accepted from the server is another watch taking a task, table status brings the table`() {
+        val taken = decode<ServerMessage.TaskTaken>(
+            """{"type":"task:accepted","data":{"task":{"kind":"request","id":"tr-0002","table":4,"waiterId":"waiter-1","acceptedAt":1}}}""",
+        )
+        assertEquals(TaskKind.REQUEST, taken.task.kind)
+        assertEquals("tr-0002", taken.task.id)
+        val table = decode<ServerMessage.TableChanged>(
+            """{"type":"table:status","data":{"table":{"number":4,"capacity":4,"status":"free","waiterId":null}}}""",
+        ).table
+        assertEquals(4, table.number)
+        assertEquals(TableStatus.FREE, table.status)
+        assertNull(table.waiterId)
     }
 
     @Test

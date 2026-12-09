@@ -17,7 +17,7 @@ Con cada tarea nueva el reloj **vibra**, con un patrón distinto para pedidos y 
 flowchart LR
     P["Teléfono"] -->|"order:new, table:request"| S["Servidor"]
     TV["TV cocina"] -->|"order:status ready"| S
-    S -->|"sync, order:ready, table:request, order:status"| W["Reloj<br/>(esta app)"]
+    S -->|"sync, order:ready, table:request, order:status<br/>task:accepted, table:status"| W["Reloj<br/>(esta app)"]
     W -->|"task:accepted, delivery:confirmed"| S
     S -->|"task:accepted, order:status delivered"| P
 ```
@@ -32,7 +32,7 @@ La app vive en `apps/watch/` y **copia la arquitectura del teléfono**: las mism
 | Modo | **Independiente** (`standalone`): no necesita un teléfono emparejado |
 | Red | OkHttp (WebSocket) + kotlinx.serialization (JSON) |
 | Permisos | `INTERNET`, `VIBRATE`, tráfico sin cifrar (`ws://`) |
-| Pruebas | 54 pruebas unitarias (JUnit + MockWebServer) |
+| Pruebas | 63 pruebas unitarias (JUnit + MockWebServer) |
 
 ---
 
@@ -159,8 +159,10 @@ Detalles que importan:
 
 - **El reloj se registra con `role: "watch"`** y el `waiterId` del mesero. El servidor le manda `order:ready` y `table:request` **solo a los relojes de ese mesero**.
 - **`order:status` le llega a todos**: el reloj filtra por `waiterId` y lo usa para quitar pedidos que se entregaron desde otro dispositivo o que se cancelaron.
-- **El `sync` reconstruye los pedidos listos.** Si el wifi se va mientras cocina termina un pedido, al reconectar el `sync` lo trae y aparece igual. El estado *Conectado* se muestra solo **después** del `sync`, como en el teléfono.
-- **Las solicitudes de mesa no vienen en el `sync`** (el protocolo no las incluye): si el reloj se reinicia, se pierden. Está en la sección 10.
+- **El `sync` reconstruye toda la lista.** Trae los pedidos listos, las **solicitudes pendientes** (`tableRequests`) y los pedidos que el mesero **ya aceptó** (`acceptedTasks`). Si el wifi se va o la app se reinicia, al volver la lista queda igual, con los pedidos "En camino" todavía en camino. El estado *Conectado* se muestra solo **después** del `sync`, como en el teléfono.
+- **`serverTime` corrige el reloj.** El `sync` trae la hora del servidor; el reloj calcula su desfase y convierte `readyAt` y `createdAt` a su propia hora, así "hace 5 min" es cierto aunque el reloj vaya adelantado o atrasado.
+- **Con dos relojes del mismo mesero**, el servidor avisa a los demás con `task:accepted` cuando uno acepta: la tarea desaparece (o queda "En camino") en todos.
+- **Al cobrar la mesa** (`bill:paid`), el reloj recibe `table:status` con la mesa `free` y quita sus solicitudes pendientes; el servidor también las cierra, así que no vuelven en el `sync`.
 
 ---
 
@@ -304,11 +306,12 @@ Todo lo que le pasa a la lista es un **evento**, y `reduce(estado, evento)` devu
 | Evento | Efecto |
 |---|---|
 | `SessionStarted` | Otro mesero: lista vacía |
-| `Synced` | Reconstruye los pedidos listos de este mesero; conserva las solicitudes y el "aceptado" |
+| `Synced` | Reconstruye los pedidos listos de este mesero, las solicitudes pendientes y el "en camino", con la hora corregida por `serverTime` |
 | `OrderReady` | Agrega el pedido (si no estaba) |
 | `OrderChanged` | Si sigue listo, lo agrega; si ya no (entregado, cancelado), lo quita |
 | `TableRequested` | Agrega la solicitud |
-| `Accepted` | Pedido: queda "En camino". Solicitud: se quita (no tiene segundo paso) |
+| `Accepted` | Pedido: queda "En camino". Solicitud: se quita (no tiene segundo paso). Viene del `ack` o del aviso de otro reloj |
+| `TableFreed` | La mesa se pagó: quita sus solicitudes (los pedidos se quedan) |
 | `Delivered` | Quita el pedido |
 
 ```kotlin
@@ -323,7 +326,7 @@ is TaskEvent.Accepted -> {
 }
 ```
 
-**Orden:** la más vieja primero (`since`). Un detalle encontrado en la prueba completa: el reloj del emulador iba 9 s atrás del servidor, y mezclar la hora del servidor (`readyAt`) con la del reloj desordenaba la lista. Ahora los eventos en vivo usan la hora del reloj, y el `sync` usa `min(readyAt, ahora)`. Hay dos pruebas para eso.
+**Orden:** la más vieja primero (`since`). Un detalle encontrado en la prueba completa: el reloj del emulador iba 9 s atrás del servidor, y mezclar la hora del servidor (`readyAt`) con la del reloj desordenaba la lista. Ahora los eventos en vivo usan la hora del reloj, y el `sync` convierte las horas del servidor con el desfase que da `serverTime` (nunca en el futuro). Hay pruebas para cada caso.
 
 ### 7.4 `data/repository/TaskRepository.kt`
 
@@ -368,14 +371,14 @@ fun Modifier.screenRing(color: Color, progress: () -> Float = { 1f }): Modifier
   `progress` es una función y se lee **al dibujar**: el anillo se anima sin volver a componer la pantalla (menos trabajo, menos batería).
 - **`screens/TaskScreen.kt`**: etiqueta → número → contexto → meta, o etiqueta → número → error. Si la tarea desaparece mientras está abierta (otro reloj la atendió), muestra "Ya se atendió." con *Volver*.
 
-### 7.7 Las pruebas (54)
+### 7.7 Las pruebas (63)
 
 | Archivo | Pruebas | Qué cubre |
 |---|---|---|
-| `ProtocolCodecTest` | 12 | Cada mensaje entrante y saliente; campos que faltan; tipos desconocidos |
+| `ProtocolCodecTest` | 15 | Cada mensaje entrante y saliente; el `sync` nuevo y el de un servidor viejo; tipos desconocidos |
 | `GastroSocketTest` | 7 | Registro, `ack`, `error`, tiempo agotado, reconexión, *Sin conexión* sin parpadeo |
-| `TaskRepositoryTest` | 7 | Aceptar y entregar con `ack`; vibrar solo lo nuevo; un lote, un aviso |
-| `TaskReducerTest` | 19 | Cada evento de `reduce`, filtros por mesero, orden por hora, relojes desfasados |
+| `TaskRepositoryTest` | 9 | Aceptar y entregar con `ack`; vibrar solo lo nuevo; un lote, un aviso; reinicio; otro reloj y mesa pagada |
+| `TaskReducerTest` | 23 | Cada evento de `reduce`, filtros por mesero, orden por hora, `serverTime`, solicitudes del `sync`, mesa pagada |
 | `VoiceTest` | 9 | Frases, tiempos ("ahora", "5 min", "1 h 05"), errores, cuándo reintentar |
 
 ---
@@ -472,20 +475,23 @@ cd apps/watch
 | `CLEARTEXT communication not permitted` | Android bloquea `ws://` sin cifrar | El manifiesto ya trae `usesCleartextTraffic="true"`; no lo quites |
 | No conecta aunque la IP es correcta | El Firewall de Windows bloquea el puerto 3000 | Permite Node.js en redes privadas |
 | El reloj no vibra | Modo *No molestar* o *Teatro* en el reloj; el emulador no vibra nunca | Revisa con `dumpsys vibrator_manager` |
-| Una solicitud de mesa desapareció | Se reinició la app: las solicitudes viven en memoria (el `sync` no las trae) | Limitación del protocolo, ver abajo |
-| La "cuenta" sigue en la lista después de cobrar | El protocolo no le avisa al reloj que la mesa se pagó | Tócala y **Aceptar** para quitarla |
+| Una solicitud desapareció sin tocarla | Otro reloj del mismo mesero la aceptó, o se cobró la mesa | Es lo esperado: ya se atendió |
+| Después de reiniciar faltan solicitudes o el "En camino" | El servidor es anterior al bloque B3 y su `sync` no trae `tableRequests` ni `acceptedTasks` | Actualiza el servidor (`git pull` y reinícialo) |
 | `adb shell input rotaryencoder scroll 2` no hace nada | Falta `--axis` | `adb shell input rotaryencoder scroll --axis SCROLL,-1.5` |
 | `INSTALL_FAILED_INSUFFICIENT_STORAGE` o el emulador va muy lento | Poca RAM o disco en la compu | Cierra los demás emuladores; *Wipe Data* en el Device Manager |
 | Con `adb shell wm size 384x384` se corta el anillo arriba a la izquierda | El emulador sigue aplicando la máscara redonda del tamaño real (480 px) | Para probar 192 dp crea un AVD *Small Round*; no uses `wm size` |
 | `Unable to delete directory ... build` | OneDrive bloquea archivos de la carpeta | Borra `apps/watch/app/build`; pausa OneDrive al compilar |
 
-### Lo que el protocolo no alcanzó a cubrir
+### Lo que se agregó al protocolo para el reloj
 
-| Falta | Efecto en el reloj | Propuesta |
-|---|---|---|
-| El `sync` del reloj no trae **solicitudes de mesa pendientes** | Si la app se reinicia, se pierden las solicitudes | Agregar `tableRequests` al `sync` del rol `watch` |
-| El `sync` no dice qué pedidos **ya aceptó** el mesero | Tras reiniciar, un pedido "En camino" vuelve a "Pedido listo" (aceptarlo otra vez sí funciona: el servidor responde con el mismo `ack`) | Agregar `acceptedAt` al pedido, o la lista de tareas aceptadas al `sync` |
-| No hay aviso cuando **otro reloj** acepta una solicitud | Con dos relojes del mismo mesero, la solicitud queda en el otro | Mandar `task:accepted` a todos los relojes del mesero |
-| No hay aviso cuando la **mesa se paga o se libera** | Una solicitud de "cuenta" queda en la lista aunque ya se cobró | Usar `table:status` (ya existe para el teléfono) también en el reloj, o cerrar las solicitudes al pagar |
-| Las solicitudes **no tienen "atendida"** | Aceptar una solicitud es la única forma de cerrarla | Está bien para hoy; se documentó como decisión |
-| Los mensajes no traen la **hora del servidor** | "hace N min" mezcla relojes si el del dispositivo va desfasado | Agregar `serverTime` al `sync` para calcular el desfase |
+Al probar el reloj salieron cinco huecos del protocolo. Se cerraron en `PROTOCOL.md` ("Cambios del bloque B3") y en el servidor, **solo agregando** campos y destinatarios: el teléfono y la TV no cambiaron.
+
+| Hueco | Arreglo |
+|---|---|
+| El `sync` del reloj no traía las **solicitudes pendientes** | `sync.tableRequests`: las de ese mesero que nadie aceptó y cuya mesa no se pagó después |
+| El `sync` no decía qué pedidos **ya aceptó** el mesero | `sync.acceptedTasks`: pedidos aceptados que siguen `ready` ("En camino") |
+| No había aviso cuando **otro reloj** aceptaba | `task:accepted` llega también a los demás relojes del mesero |
+| No había aviso cuando **se pagaba la mesa** | `table:status` llega también al reloj del mesero de la mesa; pagar cierra las solicitudes pendientes |
+| No había **hora del servidor** | `sync.serverTime`, y `createdAt` en cada `TableRequest` |
+
+Lo único que sigue igual a propósito: una solicitud **no tiene un paso de "atendida"**; aceptarla es atenderla.

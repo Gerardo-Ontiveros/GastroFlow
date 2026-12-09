@@ -15,6 +15,7 @@ object MessageType {
     const val ORDER_STATUS = "order:status"
     const val TABLE_REQUEST = "table:request"
     const val TASK_ACCEPTED = "task:accepted"
+    const val TABLE_STATUS = "table:status"
     const val DELIVERY_CONFIRMED = "delivery:confirmed"
     const val ACK = "ack"
     const val ERROR = "error"
@@ -61,7 +62,23 @@ data class DeliveryConfirmedData(val orderId: String)
 
 /** The watch gets only its waiter's active orders; `tables` and `menu` come empty (PROTOCOL.md). */
 @Serializable
-data class SyncData(val orders: List<Order> = emptyList())
+data class SyncData(
+    val orders: List<Order> = emptyList(),
+    /** Server clock when the sync was built: lets the watch correct its own clock. */
+    val serverTime: Long? = null,
+    /** Pending table requests of this waiter. Null from an older server (then the watch keeps its own). */
+    val tableRequests: List<TableRequest>? = null,
+    /** This waiter's orders that were accepted and are still ready ("en camino"). */
+    val acceptedTasks: List<AcceptedTask>? = null,
+)
+
+/** `data` of `task:accepted` Server → Watch: ANOTHER watch of this waiter took the task. */
+@Serializable
+data class TaskNoticeData(val task: AcceptedTask)
+
+/** `data` of `table:status`. */
+@Serializable
+data class TableStatusData(val table: Table)
 
 /** `data` of `order:ready`: only for the watch of the waiter who took the order. */
 @Serializable
@@ -95,6 +112,12 @@ sealed interface ServerMessage {
     data class OrderReady(val data: OrderReadyData) : ServerMessage
     data class OrderStatusChanged(val order: Order) : ServerMessage
     data class TableRequested(val request: TableRequest) : ServerMessage
+
+    /** Another watch of the same waiter accepted a task. */
+    data class TaskTaken(val task: AcceptedTask) : ServerMessage
+
+    /** A table of this waiter changed (the watch cares about "free": the table was paid). */
+    data class TableChanged(val table: Table) : ServerMessage
     data class Ack(val requestId: String?, val data: AckData) : ServerMessage
     data class Error(val requestId: String?, val code: String, val message: String) : ServerMessage
 
@@ -136,6 +159,8 @@ object ProtocolCodec {
         MessageType.ORDER_STATUS ->
             ServerMessage.OrderStatusChanged(json.decodeFromJsonElement<OrderEventData>(e.data).order)
         MessageType.TABLE_REQUEST -> ServerMessage.TableRequested(json.decodeFromJsonElement<TableRequest>(e.data))
+        MessageType.TASK_ACCEPTED -> ServerMessage.TaskTaken(json.decodeFromJsonElement<TaskNoticeData>(e.data).task)
+        MessageType.TABLE_STATUS -> ServerMessage.TableChanged(json.decodeFromJsonElement<TableStatusData>(e.data).table)
         MessageType.ACK -> ServerMessage.Ack(e.requestId, json.decodeFromJsonElement<AckData>(e.data))
         MessageType.ERROR -> json.decodeFromJsonElement<ErrorData>(e.data)
             .let { ServerMessage.Error(e.requestId, it.code, it.message) }

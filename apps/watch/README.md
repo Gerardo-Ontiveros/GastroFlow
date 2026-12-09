@@ -14,7 +14,7 @@ Wear OS → *Large Round*) y el servidor corriendo (`pnpm dev` en `server/`).
 
 ```bash
 cd apps/watch
-./gradlew testDebugUnitTest     # 54 pruebas unitarias
+./gradlew testDebugUnitTest     # 63 pruebas unitarias
 ./gradlew assembleDebug         # APK en app/build/outputs/apk/debug/
 ```
 
@@ -49,7 +49,9 @@ ui/screens/       Start, Server, Tasks (lista con corona), Task (una tarea por p
 
 - **Aceptar una solicitud de mesa la cierra**: el protocolo no tiene un segundo paso para solicitudes.
   Un pedido aceptado queda "En camino" hasta **Confirmar entrega**.
-- **Las solicitudes viven en memoria**: el `sync` no las trae; si la app se reinicia, se pierden.
+- **El `sync` es la fuente de verdad**: trae las solicitudes pendientes, los pedidos "En camino" y la hora del servidor
+  (`serverTime`), así que reiniciar la app no pierde nada. Otro reloj del mismo mesero que acepta una tarea
+  (`task:accepted`) o una mesa que se cobra (`table:status` libre) la quitan de la lista sin vibrar.
 - **Una vibración por lote**: si llegan varias tareas juntas (un `sync`), vibra una vez; gana el patrón de pedido.
 - **Sin grano y sin animaciones en reposo**, por batería (OLED).
 - Fuentes Fraunces, Manrope y DM Mono con licencia OFL en `licenses/`.

@@ -55,13 +55,33 @@ enum class TableRequestKind {
     @SerialName("other") OTHER,
 }
 
-/** `data` of `table:request` as the WATCH receives it: with its own id (PROTOCOL.md, section 4). */
+/**
+ * `data` of `table:request` as the WATCH receives it: with its own id (PROTOCOL.md, section 4).
+ * `createdAt` is in the SERVER clock; null from servers older than block B3.
+ */
 @Serializable
 data class TableRequest(
     val tableRequestId: String,
     val table: Int,
     val kind: TableRequestKind,
     val note: String = "",
+    val createdAt: Long? = null,
+)
+
+@Serializable
+enum class TableStatus {
+    @SerialName("free") FREE,
+    @SerialName("occupied") OCCUPIED,
+    @SerialName("awaiting_bill") AWAITING_BILL,
+}
+
+/** A table, as in `table:status`. The watch only needs to know when one is freed (paid). */
+@Serializable
+data class Table(
+    val number: Int,
+    val status: TableStatus,
+    val capacity: Int = 0,
+    val waiterId: String? = null,
 )
 
 /** What `task:accepted` accepts: going for a ready order, or attending a table request. */

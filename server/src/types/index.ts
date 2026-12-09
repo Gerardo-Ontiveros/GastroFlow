@@ -61,12 +61,14 @@ export interface TableRequest {
   table: number;
   kind: TableRequestKind;
   note: string;
+  /** When the phone sent it (server clock). */
+  createdAt: number;
 }
 
 // ===== Tasks =====
 export type TaskKind = "order" | "request";
 
-/** What the phone receives when the watch accepts a task (task:accepted, Server -> Phone). */
+/** What phones and the OTHER watches of the waiter receive when a watch accepts a task (task:accepted). */
 export interface AcceptedTask {
   kind: TaskKind;
   id: string;
