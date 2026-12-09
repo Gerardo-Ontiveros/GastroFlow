@@ -1,0 +1,12 @@
+# Node
+node_modules/
+*.db
+.env
+
+# Android
+.gradle/
+build/
+local.properties
+.idea/
+*.apk
+captures/
