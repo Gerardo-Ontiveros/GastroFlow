@@ -1,0 +1,10 @@
+Fotos de los platillos (4:3, tono cálido). El nombre debe ser igual al campo "photo" del menú:
+
+  tacos_pastor.jpg
+  enchiladas_verdes.jpg
+  chilaquiles_rojos.jpg
+  pozole_rojo.jpg
+  quesadilla.jpg
+  agua_horchata.jpg
+
+Si falta una, la app muestra la inicial del platillo en Fraunces (DESIGN.md, sección 6).
