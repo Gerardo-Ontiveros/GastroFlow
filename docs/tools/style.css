@@ -1,0 +1,31 @@
+@page { size: A4; }
+* { box-sizing: border-box; }
+body { font-family: "Segoe UI", Arial, sans-serif; font-size: 10.5pt; line-height: 1.55; color: #212529; margin: 0; }
+.cover { height: 240mm; overflow: hidden; padding-top: 55mm; page-break-after: always; border-left: 10px solid #e8590c; padding-left: 14mm; }
+.cover .badge { color: #e8590c; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; font-size: 11pt; }
+.cover h1 { font-size: 54pt; margin: 8mm 0 0; line-height: 1; }
+.cover .sub { font-size: 24pt; font-weight: 400; margin: 3mm 0 12mm; border: 0; color: #343a40; padding: 0; }
+.cover .lead { font-size: 13pt; color: #495057; max-width: 120mm; }
+.cover .meta { margin-top: 40mm; color: #868e96; font-size: 10pt; }
+.toc { page-break-after: always; }
+.tochead { font-size: 24pt; margin: 0 0 8mm; border: 0; }
+.toc ol { font-size: 13pt; line-height: 2.1; padding-left: 8mm; }
+.toc a { color: #212529; text-decoration: none; }
+h2 { font-size: 19pt; margin: 14mm 0 4mm; padding-bottom: 2mm; border-bottom: 2px solid #e8590c; page-break-after: avoid; }
+h3 { font-size: 13pt; margin: 8mm 0 2mm; color: #c2410c; page-break-after: avoid; }
+p, li { orphans: 3; widows: 3; }
+code { font-family: Consolas, "Cascadia Mono", monospace; font-size: 9.2pt; background: #f1f3f5; padding: 1px 4px; border-radius: 3px; }
+pre { background: #f6f8fa; border: 1px solid #e1e4e8; border-left: 4px solid #e8590c; border-radius: 4px; padding: 3mm 4mm; margin: 4mm 0; white-space: pre-wrap; word-wrap: break-word; page-break-inside: avoid; }
+pre code { background: none; padding: 0; font-size: 8.8pt; line-height: 1.45; }
+table { border-collapse: collapse; width: 100%; margin: 4mm 0; font-size: 9.5pt; page-break-inside: avoid; }
+th { background: #fff3e6; text-align: left; }
+th, td { border: 1px solid #dee2e6; padding: 2mm 3mm; vertical-align: top; }
+blockquote { margin: 4mm 0; padding: 2mm 5mm; background: #e7f5ff; border-left: 4px solid #1c7ed6; border-radius: 3px; page-break-inside: avoid; }
+blockquote p { margin: 1mm 0; }
+figure { margin: 5mm 0; text-align: center; page-break-inside: avoid; }
+figure img { max-width: 100%; max-height: 200mm; }
+hr { border: 0; border-top: 1px solid #dee2e6; margin: 6mm 0; }
+.hljs { background: transparent !important; }
+h2 { page-break-before: always; margin-top: 0; }
+figure img { max-height: 195mm; object-fit: contain; }
+p.keep { page-break-after: avoid; }

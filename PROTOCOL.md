@@ -11,6 +11,16 @@ Si algo cambia aquí, se avisa al otro antes de programarlo.
 
 ---
 
+> ### Cambios del bloque 2
+>
+> Solo se **agregó** contenido; nada de lo anterior cambió.
+>
+> 1. **Nuevo evento `order:late`** (Server → TV): avisa una sola vez cuando un pedido en preparación se atrasa. Ver sección 4.
+> 2. **Nuevo código de error `FORBIDDEN`**: el rol que mandó el mensaje no tiene permiso para ese evento. Ver sección 2.
+> 3. **`inventory:depleted` manda la lista COMPLETA** de platillos no disponibles, no solo los nuevos. El teléfono debe **reemplazar** su lista con ella (una lista vacía significa "todo disponible").
+
+---
+
 ## 1. Conexión
 
 | Desde | URL |
@@ -71,6 +81,7 @@ Si algo falló:
 | `OUT_OF_STOCK` | No alcanzan los ingredientes |
 | `INVALID_TRANSITION` | Cambio de estado no permitido (ej. `pending` → `delivered`) |
 | `NOT_FOUND` | El pedido, mesa o platillo no existe |
+| `FORBIDDEN` | El rol que mandó el mensaje no puede usar ese evento (ej. un `phone` mandando `order:status`, o un `watch` confirmando el pedido de otro mesero) |
 
 ---
 
@@ -121,6 +132,7 @@ El servidor responde con el estado actual para que la pantalla no arranque vací
 | `bill:create` | Phone → Server → Phone | B |
 | `bill:paid` | Phone → Server → Phones | B |
 | `inventory:depleted` | Server → Phones | A |
+| `order:late` | Server → TV | A |
 
 ---
 
@@ -305,6 +317,22 @@ El servidor libera la mesa y manda `table:status` a todos los teléfonos.
 ```
 
 El teléfono oculta o deshabilita esos platillos en el menú.
+
+> **Lista completa:** `dishIds` trae **todos** los platillos que hoy no están disponibles, no solo los que se acaban de agotar. El teléfono debe **reemplazar** su lista actual con esta. Así también funciona cuando se repone inventario o se cancela un pedido: llega la lista sin esos platillos (vacía si todo volvió a estar disponible). Solo se manda cuando la lista **cambia**.
+> El `menu` del `sync` ya viene con `available` calculado con el inventario real.
+
+---
+
+### `order:late`: Server → TV
+
+Se manda **una sola vez** por pedido, cuando un pedido en `preparing` lleva más tiempo que su `estimatedMinutes`:
+
+```json
+{ "type": "order:late", "data": { "orderId": "o-0007", "minutesLate": 2 } }
+```
+
+- `minutesLate`: minutos de atraso al momento del aviso (mínimo 1).
+- No lleva `requestId`: lo manda el servidor por su cuenta.
 
 ---
 

@@ -1,0 +1,16 @@
+{
+  "name": "gastroflow-docs-tools",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Markdown (with Mermaid diagrams) to PDF for the GastroFlow docs. Independent from server/.",
+  "type": "module",
+  "scripts": {
+    "pdf": "node build.mjs"
+  },
+  "dependencies": {
+    "@mermaid-js/mermaid-cli": "^12.2.0",
+    "highlight.js": "^11.12.0",
+    "marked": "^18.4.1",
+    "puppeteer-core": "^26.0.0"
+  }
+}

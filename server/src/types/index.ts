@@ -64,4 +64,12 @@ export type ErrorCode =
   | "NOT_REGISTERED"
   | "OUT_OF_STOCK"
   | "INVALID_TRANSITION"
-  | "NOT_FOUND";
+  | "NOT_FOUND"
+  | "FORBIDDEN";
+
+/** A registered device, as stored by the WebSocket server. */
+export interface Client {
+  role: Role;
+  deviceId: string;
+  waiterId?: string;
+}
