@@ -4,7 +4,8 @@
   "description": "",
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "test:smoke": "tsx scripts/smoke-test.ts"
   },
   "keywords": [],
   "author": "",
@@ -20,7 +21,11 @@
   "type": "module",
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
   }
 }
