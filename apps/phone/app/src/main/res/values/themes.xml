@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Only the window before Compose draws: masa background, so the launch does not flash white. -->
+    <style name="Theme.GastroFlowPhone" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/masa</item>
+        <item name="android:statusBarColor">@color/masa</item>
+        <item name="android:navigationBarColor">@color/masa</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
