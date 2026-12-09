@@ -64,7 +64,18 @@ const withImages = source.replace(/```mermaid\n([\s\S]*?)```/g, (_, code) => {
   const buf = fs.readFileSync(png);
   const widthPx = Math.round((buf.readUInt32BE(16) / 3) * 1.1); // natural size, so small diagrams stay small
   return `<figure><img style="width:min(100%,${widthPx}px)" src="data:image/png;base64,${buf.toString("base64")}"></figure>\n`;
-});
+}).replace(
+  // Local images (![alt](img/x.png) or <img src="img/x.png">), relative to the .md: embedded as
+  // base64, because the PDF page is loaded from memory and cannot resolve relative paths.
+  /(!\[[^\]]*\]\(|<img\b[^>]*?\bsrc=")([^)"\s]+\.(png|jpe?g|gif|svg|webp))/gi,
+  (match, prefix, ref, ext) => {
+    if (/^(data:|https?:)/i.test(ref)) return match;
+    const file = path.resolve(path.dirname(input), ref);
+    if (!fs.existsSync(file)) throw new Error(`Image not found: ${ref} (${file})`);
+    const mime = { jpg: "jpeg", svg: "svg+xml" }[ext.toLowerCase()] ?? ext.toLowerCase();
+    return `${prefix}data:image/${mime};base64,${fs.readFileSync(file).toString("base64")}`;
+  },
+);
 
 // ----- 2. Markdown -> HTML with syntax highlighting -----
 const escapeHtml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");

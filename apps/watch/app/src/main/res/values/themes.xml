@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Only the window before Compose draws: pure black (OLED), so the launch does not flash. -->
+    <style name="Theme.GastroFlowWatch" parent="android:Theme.DeviceDefault">
+        <item name="android:windowBackground">@color/negro</item>
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

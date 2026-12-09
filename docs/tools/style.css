@@ -29,3 +29,8 @@ hr { border: 0; border-top: 1px solid #dee2e6; margin: 6mm 0; }
 h2 { page-break-before: always; margin-top: 0; }
 figure img { max-height: 195mm; object-fit: contain; }
 p.keep { page-break-after: avoid; }
+/* Screenshot galleries: <div class="shots"><figure><img src="..."><figcaption>…</figcaption></figure>…</div> */
+.shots { display: flex; flex-wrap: wrap; gap: 4mm 5mm; justify-content: center; margin: 5mm 0; page-break-inside: avoid; }
+.shots figure { margin: 0; width: 38mm; }
+.shots img { width: 38mm; height: 38mm; }
+figcaption { font-size: 8.8pt; color: #495057; margin-top: 1.5mm; line-height: 1.35; }
