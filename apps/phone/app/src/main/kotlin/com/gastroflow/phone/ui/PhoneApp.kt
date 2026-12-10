@@ -120,6 +120,7 @@ fun PhoneApp(vm: AppViewModel, onExit: () -> Unit) {
                     is Route.Table -> TableScreen(
                         number = screen.number,
                         floor = floor,
+                        waiterId = waiterId,
                         connection = connection,
                         pending = pending,
                         fresh = fresh,

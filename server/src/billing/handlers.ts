@@ -10,7 +10,7 @@ import {
  */
 export function registerBillingHandlers(service: BillingService): void {
   registerHandler("table:request", ({ ws, client, msg }) => {
-    if (client.role !== "phone") {
+    if (client.role !== "phone" || client.waiterId === undefined) {
       sendError(ws, "FORBIDDEN", "Only a phone can send table requests", msg.requestId);
       return;
     }
@@ -19,7 +19,7 @@ export function registerBillingHandlers(service: BillingService): void {
       sendError(ws, "INVALID_MESSAGE", parsed.message, msg.requestId);
       return;
     }
-    const result = service.createTableRequest(parsed.value);
+    const result = service.createTableRequest(client.waiterId, parsed.value);
     if (!result.ok) {
       sendError(ws, result.code, result.message, msg.requestId);
       return;
@@ -55,7 +55,7 @@ export function registerBillingHandlers(service: BillingService): void {
   });
 
   registerHandler("bill:create", ({ ws, client, msg }) => {
-    if (client.role !== "phone") {
+    if (client.role !== "phone" || client.waiterId === undefined) {
       sendError(ws, "FORBIDDEN", "Only a phone can create bills", msg.requestId);
       return;
     }
@@ -64,7 +64,7 @@ export function registerBillingHandlers(service: BillingService): void {
       sendError(ws, "INVALID_MESSAGE", parsed.message, msg.requestId);
       return;
     }
-    const result = service.createBill(parsed.value);
+    const result = service.createBill(client.waiterId, parsed.value);
     if (!result.ok) {
       sendError(ws, result.code, result.message, msg.requestId);
       return;
@@ -73,7 +73,7 @@ export function registerBillingHandlers(service: BillingService): void {
   });
 
   registerHandler("bill:paid", ({ ws, client, msg }) => {
-    if (client.role !== "phone") {
+    if (client.role !== "phone" || client.waiterId === undefined) {
       sendError(ws, "FORBIDDEN", "Only a phone can register a payment", msg.requestId);
       return;
     }
@@ -82,7 +82,7 @@ export function registerBillingHandlers(service: BillingService): void {
       sendError(ws, "INVALID_MESSAGE", parsed.message, msg.requestId);
       return;
     }
-    const result = service.payBill(parsed.value);
+    const result = service.payBill(client.waiterId, parsed.value);
     if (!result.ok) {
       sendError(ws, result.code, result.message, msg.requestId);
       return;

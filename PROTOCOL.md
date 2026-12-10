@@ -41,6 +41,18 @@ Si algo cambia aquí, se avisa al otro antes de programarlo.
 > 4. **`task:accepted` también llega a los demás relojes del mismo mesero** (no al que lo aceptó), con la misma forma que el aviso al phone. Así una solicitud aceptada en un reloj desaparece de los otros. Ver sección 4.
 > 5. **`table:status` también llega al reloj del mesero de la mesa**; cuando la mesa se libera, al reloj de quien la atendía. **Pagar una mesa cierra sus solicitudes pendientes**: ya no vuelven en el `sync`. Ver sección 4.
 
+> ### Reglas del ciclo de la mesa
+>
+> Ningún mensaje cambió de forma: solo hay **errores nuevos** para lo que antes se dejaba pasar.
+>
+> 1. **Cada mesero atiende solo sus mesas.** En una mesa con mesero, solo ese mesero puede mandar `order:new`, `table:request`, `bill:create` y `bill:paid`; otro → `FORBIDDEN`. Una mesa `free` la toma cualquiera con su primer pedido.
+> 2. **No se cobra lo que no se ha entregado.** `bill:create`, `bill:paid` y `table:request` con `kind: "bill"` exigen que **todos** los pedidos de la mesa estén `delivered` o `cancelled`; si no → `INVALID_TRANSITION` (el `message` dice cuántos y cuáles faltan).
+> 3. **Solo existen las mesas 1 a 8.** `order:new` a otra mesa → `NOT_FOUND`, sin tocar el inventario.
+> 4. **La cocina no entrega.** `order:status` con `status: "delivered"` → `FORBIDDEN`: la entrega solo la confirma el reloj (`delivery:confirmed`).
+> 5. **Primero se acepta, luego se entrega.** `delivery:confirmed` de un pedido `ready` sin `task:accepted` previo → `INVALID_TRANSITION`.
+> 6. **Una mesa con todos sus pedidos cancelados se libera sola** (→ `free`, con `table:status`): no hay nada que entregar ni que cobrar.
+> 7. **Liberar una mesa cierra sus solicitudes** (al pagar o al cancelarse todo). Aceptar una solicitud cerrada → `INVALID_TRANSITION`.
+
 ---
 
 ## 1. Conexión
@@ -186,7 +198,13 @@ El servidor responde con el estado actual para que la pantalla no arranque vací
 - `clientOrderId` lo genera el teléfono (`deviceId-fecha-contador`). Si el teléfono reenvía el mismo, el servidor **no lo duplica**; solo vuelve a contestar.
 - `priority`: `"normal"` | `"high"`.
 
-Respuesta al teléfono: `ack` con el pedido creado (`data.order`), o `error` con `OUT_OF_STOCK`.
+Respuesta al teléfono: `ack` con el pedido creado (`data.order`), o `error`:
+
+- `OUT_OF_STOCK`: no alcanza el inventario.
+- `NOT_FOUND`: la mesa no existe (solo hay mesas 1 a 8).
+- `FORBIDDEN`: la mesa la atiende **otro** mesero. Una mesa `free` la toma quien mande su primer pedido.
+
+Un pedido rechazado no descuenta inventario.
 
 El servidor reenvía a la **TV**:
 
@@ -208,7 +226,7 @@ La TV pide mover un pedido:
 }
 ```
 
-El servidor valida la transición y avisa a **phones y watches** (y a las demás TVs):
+El servidor valida la transición y avisa a **phones y watches** (y a las demás TVs). La TV puede mandar `preparing`, `ready` y `cancelled`; `delivered` → `FORBIDDEN`, porque la entrega solo la confirma el reloj (`delivery:confirmed`).
 
 ```json
 { "type": "order:status", "data": { "order": { /* Order actualizado */ } } }
@@ -248,6 +266,7 @@ Reglas:
 
 - Solo el **mesero dueño** puede aceptar: el del pedido, o el de la mesa al que se mandó la solicitud. Otro → `FORBIDDEN`.
 - Un pedido solo se acepta si está `ready`; si no → `INVALID_TRANSITION`. Id inexistente → `NOT_FOUND`.
+- Una solicitud **cerrada** (su mesa se liberó después de pedirla) → `INVALID_TRANSITION`.
 - Si el reloj **reenvía** una tarea ya aceptada, recibe `ack` con la misma tarea y el phone **no** recibe un segundo aviso.
 
 Respuesta al reloj: `ack` con `data.task` (un `AcceptedTask`).
@@ -279,6 +298,9 @@ Un reloj que recibe este aviso quita la solicitud de su lista (o marca el pedido
 
 El servidor pasa el pedido a `delivered` y avisa con `order:status` a todos.
 
+- Solo el mesero del pedido; otro → `FORBIDDEN`.
+- El pedido debe estar `ready` **y aceptado** antes (`task:accepted`); si no → `INVALID_TRANSITION`.
+
 ---
 
 ### `table:request`: Phone → Server → Watch
@@ -295,7 +317,12 @@ El servidor pasa el pedido a `delivered` y avisa con `order:status` a todos.
 - `note`: opcional, hasta 200 caracteres (por defecto `""`).
 - `kind: "bill"` además pasa la mesa de `occupied` a `awaiting_bill`.
 
-Respuesta al phone: `ack` con `data.tableRequest` (un `TableRequest`). Errores: mesa inexistente → `NOT_FOUND`; mesa `free` → `INVALID_TRANSITION`.
+Respuesta al phone: `ack` con `data.tableRequest` (un `TableRequest`). Errores:
+
+- Mesa inexistente → `NOT_FOUND`.
+- Mesa `free` → `INVALID_TRANSITION`.
+- Mesa de **otro** mesero → `FORBIDDEN`.
+- `kind: "bill"` con pedidos sin entregar (`pending`, `preparing` o `ready`) → `INVALID_TRANSITION`.
 
 Solo el **reloj del mesero de esa mesa** recibe lo mismo, más un id propio de la solicitud (`tableRequestId`, consecutivo `tr-0001`, `tr-0002`, ...) y la hora del servidor en que se pidió (`createdAt`):
 
@@ -303,7 +330,7 @@ Solo el **reloj del mesero de esa mesa** recibe lo mismo, más un id propio de l
 { "type": "table:request", "data": { "tableRequestId": "tr-0002", "table": 4, "kind": "bill", "note": "", "createdAt": 1733700240000 } }
 ```
 
-La solicitud queda **pendiente** hasta que el reloj la acepta (`task:accepted`) o se paga la mesa (`bill:paid`). Las pendientes vuelven en el `sync` del reloj.
+La solicitud queda **pendiente** hasta que el reloj la acepta (`task:accepted`) o la mesa se libera (`bill:paid`, o se cancelaron todos sus pedidos). Las pendientes vuelven en el `sync` del reloj.
 
 ---
 
@@ -313,9 +340,9 @@ La solicitud queda **pendiente** hasta que el reloj la acepta (`task:accepted`) 
 { "type": "table:status", "data": { "table": { "number": 4, "capacity": 4, "status": "awaiting_bill", "waiterId": "waiter-1" } } }
 ```
 
-Se manda a **todos los phones** cada vez que una mesa cambia de estado: el primer `order:new` de una mesa `free` (→ `occupied`, con el `waiterId` de ese pedido), `table:request` con `kind: "bill"` o `bill:create` (→ `awaiting_bill`) y `bill:paid` (→ `free`, `waiterId: null`). Trae el `Table` completo.
+Se manda a **todos los phones** cada vez que una mesa cambia de estado: el primer `order:new` de una mesa `free` (→ `occupied`, con el `waiterId` de ese pedido), `table:request` con `kind: "bill"` o `bill:create` (→ `awaiting_bill`) y `bill:paid` (→ `free`, `waiterId: null`). También pasa a `free` cuando se cancela el último pedido de una mesa que ya no tiene nada que entregar ni cobrar. Trae el `Table` completo.
 
-También le llega a los **relojes del mesero de esa mesa**. Cuando la mesa pasa a `free` (ya no tiene `waiterId`), le llega al reloj del mesero que **la atendía**: para el reloj, `free` significa "se pagó", y quita las solicitudes pendientes de esa mesa (el servidor también las cierra).
+También le llega a los **relojes del mesero de esa mesa**. Cuando la mesa pasa a `free` (ya no tiene `waiterId`), le llega al reloj del mesero que **la atendía**: para el reloj, `free` significa "la mesa se fue" (pagó o se canceló todo), y quita las solicitudes pendientes de esa mesa (el servidor también las cierra).
 
 ---
 
@@ -364,7 +391,11 @@ Respuesta:
 - `tip` = `subtotal × tipPercent / 100` redondeado al centavo; `perPerson` = `total / splitBetween` redondeado **hacia arriba**.
 - Si la mesa ya tiene una cuenta **abierta**, se **recalcula** y conserva su `id`: nunca hay dos cuentas abiertas para una mesa.
 - La mesa pasa a `awaiting_bill` (y se manda `table:status`).
-- Errores: mesa inexistente o sin pedidos → `NOT_FOUND`.
+- Errores:
+  - Mesa inexistente o sin pedidos → `NOT_FOUND`.
+  - Mesa `free` → `INVALID_TRANSITION`.
+  - Mesa de **otro** mesero → `FORBIDDEN`.
+  - Algún pedido sin entregar (`pending`, `preparing` o `ready`) → `INVALID_TRANSITION`. Primero se entrega todo, luego se cobra.
 
 ---
 
@@ -388,6 +419,8 @@ Errores:
 
 - Cuenta inexistente → `NOT_FOUND`.
 - Cuenta ya pagada → `INVALID_TRANSITION`.
+- Mesa de **otro** mesero → `FORBIDDEN`.
+- Algún pedido de la mesa sin entregar → `INVALID_TRANSITION`.
 - Cuenta **desactualizada** (después del `bill:create` llegó un pedido nuevo o se canceló uno) → `INVALID_TRANSITION`. Manda `bill:create` otra vez y paga la cuenta nueva.
 
 ---
@@ -479,7 +512,12 @@ pending ──► preparing ──► ready ──► delivered
 
 ```
 free ──► occupied ──► awaiting_bill ──► free
+             │                          ▲
+             └── todos cancelados ──────┘
 ```
+
+- `occupied → awaiting_bill` solo con todos los pedidos entregados (o cancelados).
+- Mientras la mesa no está `free`, solo su `waiterId` la atiende.
 
 ### Bill
 

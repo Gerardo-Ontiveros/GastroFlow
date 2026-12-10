@@ -20,6 +20,20 @@ export interface OrderEvents {
 /** Called once for every NEW order (not for a repeated clientOrderId). */
 export type OrderCreatedListener = (order: Order) => void;
 
+/** Called after every change of status of an order, once it is saved. */
+export type OrderChangedListener = (order: Order) => void;
+
+/**
+ * Rules that other modules impose on orders (billing knows the tables and the accepted tasks).
+ * Each returns a Failure to refuse, or undefined to allow. They must be synchronous.
+ */
+export interface OrderRules {
+  /** order:new, checked inside its transaction (after the duplicate check, before touching stock). */
+  canCreate(waiterId: string, table: number): Failure | undefined;
+  /** delivery:confirmed, checked after the owner check. */
+  canDeliver(order: Order): Failure | undefined;
+}
+
 export interface OrderService {
   createOrder(waiterId: string, input: NewOrderInput): OrderResult;
   changeStatus(orderId: string, next: OrderStatus): OrderResult;
@@ -31,6 +45,10 @@ export interface OrderService {
   getOrdersByTable(table: number): Order[];
   /** Subscribes to new orders. Used by billing to occupy tables. */
   onOrderCreated(listener: OrderCreatedListener): void;
+  /** Subscribes to status changes. Used by billing to free a table whose orders were all cancelled. */
+  onOrderChanged(listener: OrderChangedListener): void;
+  /** Sets the rules of another module (billing). Without rules everything is allowed. */
+  setRules(rules: OrderRules): void;
   getSyncData(client: Client): Partial<SyncData>;
   getStock(): Stock;
   /** Upserts stock levels (restock / tests) and re-announces availability if it changed. */
@@ -49,6 +67,19 @@ export function createOrderService(
   for (const order of repo.loadActiveOrders()) active.set(order.id, order);
 
   const createdListeners: OrderCreatedListener[] = [];
+  const changedListeners: OrderChangedListener[] = [];
+  let rules: OrderRules | undefined;
+
+  /** Runs listeners after the change is saved: a bug in one must not turn a saved change into an error. */
+  function notify<T>(listeners: Array<(value: T) => void>, value: T, what: string): void {
+    for (const listener of listeners) {
+      try {
+        listener(value);
+      } catch (error) {
+        console.error(`[orders] ${what} listener threw:`, error);
+      }
+    }
+  }
 
   let lastUnavailable = unavailableDishIds(repo.getStock());
 
@@ -75,6 +106,10 @@ export function createOrderService(
     const result = repo.transaction((): OrderResult => {
       const existing = repo.findOrderByClientOrderId(input.clientOrderId);
       if (existing) return { ok: true, order: existing, duplicate: true };
+
+      // The table must exist and be free or served by this waiter (billing decides).
+      const refused = rules?.canCreate(waiterId, input.table);
+      if (refused) return refused;
 
       const required = requiredIngredients(input.items);
       const missing = findShortages(required, repo.getStock());
@@ -108,14 +143,7 @@ export function createOrderService(
     if (result.ok && !result.duplicate) {
       track(result.order);
       refreshAvailability();
-      for (const listener of createdListeners) {
-        // A bug in a listener must not turn a saved order into an error for the phone.
-        try {
-          listener(result.order);
-        } catch (error) {
-          console.error("[orders] onOrderCreated listener threw:", error);
-        }
-      }
+      notify(createdListeners, result.order, "onOrderCreated");
     }
     return result;
   }
@@ -139,6 +167,7 @@ export function createOrderService(
     });
     track(updated);
     if (next === "cancelled") refreshAvailability();
+    notify(changedListeners, updated, "onOrderChanged");
     return { ok: true, order: updated, duplicate: false };
   }
 
@@ -146,6 +175,9 @@ export function createOrderService(
     const order = getOrder(orderId);
     if (!order) return fail("NOT_FOUND", `Order ${orderId} does not exist`);
     if (order.waiterId !== waiterId) return fail("FORBIDDEN", "This order belongs to another waiter");
+    // A ready order is delivered only after its task was accepted (billing keeps the tasks).
+    const refused = order.status === "ready" ? rules?.canDeliver(order) : undefined;
+    if (refused) return refused;
     return changeStatus(orderId, "delivered");
   }
 
@@ -172,6 +204,12 @@ export function createOrderService(
     getOrdersByTable: (table) => repo.findOrdersByTable(table),
     onOrderCreated(listener) {
       createdListeners.push(listener);
+    },
+    onOrderChanged(listener) {
+      changedListeners.push(listener);
+    },
+    setRules(value) {
+      rules = value;
     },
     getSyncData,
     getStock: () => repo.getStock(),

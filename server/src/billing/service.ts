@@ -1,4 +1,5 @@
 import type { AcceptedTask, Bill, Client, ErrorCode, Order, Table, TableRequest, TableStatus } from "@/types";
+import type { OrderRules } from "@/orders/service";
 import type { SyncData } from "@/ws/server";
 import { findMenuDish } from "@/menu/catalog";
 import { computeTotals, groupLines } from "@/billing/calc";
@@ -33,10 +34,14 @@ export interface BillingEvents {
 export interface BillingService {
   /** Listener for orders' onOrderCreated: a free table becomes occupied. */
   handleOrderCreated(order: Order): void;
-  createTableRequest(input: TableRequestInput): RequestResult;
+  /** Listener for orders' onOrderChanged: a table whose orders were ALL cancelled becomes free. */
+  handleOrderChanged(order: Order): void;
+  /** What billing requires from orders: the table's waiter, and accepting before delivering. */
+  orderRules: OrderRules;
+  createTableRequest(waiterId: string, input: TableRequestInput): RequestResult;
   acceptTask(waiterId: string, input: TaskAcceptedInput): AcceptResult;
-  createBill(input: BillCreateInput): BillResult;
-  payBill(input: BillPaidInput): BillResult;
+  createBill(waiterId: string, input: BillCreateInput): BillResult;
+  payBill(waiterId: string, input: BillPaidInput): BillResult;
   getTables(): Table[];
   getSyncData(client: Client): Partial<SyncData>;
 }
@@ -44,6 +49,10 @@ export interface BillingService {
 /** The request as devices see it (without the internal waiterId). */
 const publicRequest = ({ tableRequestId, table, kind, note, createdAt }: TableRequest): TableRequest =>
   ({ tableRequestId, table, kind, note, createdAt });
+
+/** Orders the kitchen or the waiter still has to finish. */
+const isActive = (order: Order): boolean =>
+  order.status === "pending" || order.status === "preparing" || order.status === "ready";
 
 const sameIds = (a: readonly string[], b: readonly string[]): boolean =>
   a.length === b.length && [...a].sort().join(",") === [...b].sort().join(",");
@@ -66,7 +75,22 @@ export function createBillingService(
     }
     const updated: Table = { ...table, status: next, waiterId: next === "free" ? null : waiterId };
     repo.updateTable(updated);
+    if (next === "free") repo.insertRelease(table.number, now()); // closes its pending requests
     return updated;
+  }
+
+  /** Only the waiter who serves a table may act on it. A free table has no waiter yet. */
+  function checkOwner(table: Table, waiterId: string): Failure | undefined {
+    if (table.waiterId === null || table.waiterId === waiterId) return undefined;
+    return fail("FORBIDDEN", `Table ${table.number} is served by ${table.waiterId}`);
+  }
+
+  /** The bill can only be asked for or paid once every order was delivered (or cancelled). */
+  function checkAllDelivered(tableNumber: number): Failure | undefined {
+    const pending = billableOrders(tableNumber).filter(isActive);
+    if (pending.length === 0) return undefined;
+    const ids = pending.map((order) => order.id).join(", ");
+    return fail("INVALID_TRANSITION", `Table ${tableNumber} still has ${pending.length} order(s) to deliver: ${ids}`);
   }
 
   /** Orders that go into the bill: not cancelled and not covered by a PAID bill. */
@@ -85,12 +109,36 @@ export function createBillingService(
     if (changed) events.onTableChanged(changed, table.waiterId);
   }
 
-  function createTableRequest(input: TableRequestInput): RequestResult {
+  function handleOrderChanged(order: Order): void {
+    if (order.status !== "cancelled") return;
+    const table = repo.findTable(order.table);
+    if (!table || table.status === "free") return;
+    // Nothing left to deliver or to charge: the customers left before eating. Free the table.
+    if (billableOrders(order.table).length > 0) return;
+    const changed = repo.transaction(() => moveTable(table, "free", null));
+    if (changed) events.onTableChanged(changed, table.waiterId);
+  }
+
+  const orderRules: OrderRules = {
+    canCreate(waiterId, tableNumber) {
+      const table = repo.findTable(tableNumber);
+      if (!table) return fail("NOT_FOUND", `Table ${tableNumber} does not exist`);
+      return checkOwner(table, waiterId);
+    },
+    canDeliver(order) {
+      if (repo.findAcceptedTask("order", order.id)) return undefined;
+      return fail("INVALID_TRANSITION", `Order ${order.id} must be accepted (task:accepted) before it is delivered`);
+    },
+  };
+
+  function createTableRequest(sender: string, input: TableRequestInput): RequestResult {
     const table = repo.findTable(input.table);
     if (!table) return fail("NOT_FOUND", `Table ${input.table} does not exist`);
     if (table.status === "free" || table.waiterId === null) {
       return fail("INVALID_TRANSITION", `Table ${input.table} is free: no waiter to notify`);
     }
+    const notServed = checkOwner(table, sender) ?? (input.kind === "bill" ? checkAllDelivered(input.table) : undefined);
+    if (notServed) return notServed;
     const waiterId = table.waiterId;
 
     const { request, changed } = repo.transaction(() => {
@@ -133,6 +181,11 @@ export function createBillingService(
     const existing = repo.findAcceptedTask(input.kind, input.id);
     if (existing) return { ok: true, task: existing, duplicate: true };
 
+    const request = input.kind === "request" ? repo.findRequest(input.id) : undefined;
+    if (request && repo.isRequestClosed(request)) {
+      return fail("INVALID_TRANSITION", `Table request ${input.id} is closed: table ${table} was already freed`);
+    }
+
     if (order && order.status !== "ready") {
       return fail("INVALID_TRANSITION", `Order ${order.id} is ${order.status}: only a ready order can be accepted`);
     }
@@ -142,7 +195,7 @@ export function createBillingService(
     return { ok: true, task, duplicate: false };
   }
 
-  function createBill(input: BillCreateInput): BillResult {
+  function createBill(waiterId: string, input: BillCreateInput): BillResult {
     const table = repo.findTable(input.table);
     if (!table) return fail("NOT_FOUND", `Table ${input.table} does not exist`);
 
@@ -151,6 +204,8 @@ export function createBillingService(
     if (table.status === "free") {
       return fail("INVALID_TRANSITION", `Table ${input.table} is free: it cannot ask for the bill`);
     }
+    const refused = checkOwner(table, waiterId) ?? checkAllDelivered(input.table);
+    if (refused) return refused;
 
     const lines = groupLines(covered, (dishId) => findMenuDish(dishId)?.price);
     const totals = computeTotals(lines, input.tipPercent, input.splitBetween);
@@ -177,10 +232,13 @@ export function createBillingService(
     return { ok: true, bill };
   }
 
-  function payBill(input: BillPaidInput): BillResult {
+  function payBill(waiterId: string, input: BillPaidInput): BillResult {
     const bill = repo.findBill(input.billId);
     if (!bill) return fail("NOT_FOUND", `Bill ${input.billId} does not exist`);
     if (bill.paid) return fail("INVALID_TRANSITION", `Bill ${bill.id} is already paid`);
+    const table = repo.findTable(bill.table);
+    const refused = (table ? checkOwner(table, waiterId) : undefined) ?? checkAllDelivered(bill.table);
+    if (refused) return refused;
 
     // If orders were added or cancelled after bill:create, the amount is no longer right.
     const current = billableOrders(bill.table).map((order) => order.id);
@@ -201,6 +259,8 @@ export function createBillingService(
 
   return {
     handleOrderCreated,
+    handleOrderChanged,
+    orderRules,
     createTableRequest,
     acceptTask,
     createBill,

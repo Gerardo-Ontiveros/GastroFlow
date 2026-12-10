@@ -4,6 +4,7 @@ import { createBillingRepository } from "@/billing/repository";
 import { createBillingService, type BillingService, type OrdersPort } from "@/billing/service";
 import { registerBillingHandlers } from "@/billing/handlers";
 import { addSyncContributor, broadcast, sendToWaiter } from "@/ws/server";
+import type { OrderRules } from "@/orders/service";
 import type { Order } from "@/types";
 
 export interface BillingOptions {
@@ -11,9 +12,11 @@ export interface BillingOptions {
   db: Database;
 }
 
-/** What billing needs from the orders module: read orders and hear about new ones. */
+/** What billing needs from the orders module: read orders, hear about them and set its rules. */
 export interface OrdersSource extends OrdersPort {
   onOrderCreated(listener: (order: Order) => void): void;
+  onOrderChanged(listener: (order: Order) => void): void;
+  setRules(rules: OrderRules): void;
 }
 
 export interface BillingModule {
@@ -41,6 +44,8 @@ export function setupBilling(orders: OrdersSource, options: BillingOptions): Bil
   registerBillingHandlers(service);
   addSyncContributor("billing", (client) => service.getSyncData(client));
   orders.onOrderCreated((order) => service.handleOrderCreated(order));
+  orders.onOrderChanged((order) => service.handleOrderChanged(order));
+  orders.setRules(service.orderRules);
 
   return {
     service,

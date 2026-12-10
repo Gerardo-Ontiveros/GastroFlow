@@ -289,7 +289,10 @@ class AppViewModel(
                 when (val result = floorRepo.requestForTable(table, kind, note.trim())) {
                     is Result.Ok -> say(requestSent(kind, table), MessageKind.TASK)
                     is Result.Failed -> say(
-                        if (result.code == ErrorCode.INVALID_TRANSITION) "La mesa $table está libre: no hay a quién avisar."
+                        if (result.code == ErrorCode.INVALID_TRANSITION) {
+                            if (kind == TableRequestKind.BILL) "Aún hay pedidos sin entregar en la mesa $table."
+                            else "La mesa $table está libre: no hay a quién avisar."
+                        }
                         else failureText(result.code, "avisar a tu reloj"),
                         MessageKind.ERROR,
                     )
@@ -342,7 +345,12 @@ class AppViewModel(
                     it?.copy(
                         loading = false,
                         nothingToCharge = result.code == ErrorCode.NOT_FOUND,
-                        error = if (result.code == ErrorCode.NOT_FOUND) null else failureText(result.code, "calcular la cuenta"),
+                        error = when (result.code) {
+                            ErrorCode.NOT_FOUND -> null
+                            // The server only bills a table once every order was delivered.
+                            ErrorCode.INVALID_TRANSITION -> "Aún hay pedidos sin entregar en la mesa ${ui.table}. Entrégalos y vuelve a pedir la cuenta."
+                            else -> failureText(result.code, "calcular la cuenta")
+                        },
                     )
                 }
             }
