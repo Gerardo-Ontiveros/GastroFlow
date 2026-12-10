@@ -62,6 +62,11 @@ CREATE TABLE IF NOT EXISTS bill_lines (
   amount      INTEGER NOT NULL CHECK (amount >= 0),
   PRIMARY KEY (bill_id, position)
 );
+-- Every time a table becomes free (paid, or all its orders cancelled). Closes its pending requests.
+CREATE TABLE IF NOT EXISTS table_releases (
+  table_number INTEGER NOT NULL REFERENCES dining_tables(number),
+  released_at  INTEGER NOT NULL
+);
 -- Which orders a bill covers. Once the bill is paid, these orders are "closed".
 CREATE TABLE IF NOT EXISTS bill_orders (
   bill_id  TEXT NOT NULL REFERENCES bills(id),
@@ -116,6 +121,8 @@ export interface BillingRepository {
   listTables(): Table[];
   findTable(number: number): Table | undefined;
   updateTable(table: Table): void;
+  /** Records that the table became free at `at`: requests made before are closed. */
+  insertRelease(table: number, at: number): void;
 
   /** Next consecutive id, e.g. "tr-0001". Call it in the same transaction as insertRequest. */
   nextRequestId(): string;
@@ -126,6 +133,8 @@ export interface BillingRepository {
    * was not paid after they were made (paying closes them). Oldest first.
    */
   listPendingRequests(waiterId: string): StoredTableRequest[];
+  /** True if the table was freed (paid or emptied) after the request was made. */
+  isRequestClosed(request: StoredTableRequest): boolean;
 
   findAcceptedTask(kind: TaskKind, id: string): AcceptedTask | undefined;
   insertAcceptedTask(task: AcceptedTask): void;
@@ -163,13 +172,18 @@ export function createBillingRepository(database: Database): BillingRepository {
       "VALUES (?, ?, ?, ?, ?, ?, ?)",
   );
   const selectRequest = db.prepare("SELECT * FROM table_requests WHERE id = ?");
+  // A request is closed when its table was freed after it was made. Paid bills count too, for
+  // databases from before table_releases existed.
+  const CLOSED =
+    "(EXISTS (SELECT 1 FROM table_releases t WHERE t.table_number = r.table_number AND t.released_at >= r.created_at) " +
+    "OR EXISTS (SELECT 1 FROM bills b WHERE b.table_number = r.table_number AND b.paid = 1 AND b.paid_at >= r.created_at))";
   const selectPendingRequests = db.prepare(
     "SELECT r.* FROM table_requests r WHERE r.waiter_id = ? " +
       "AND NOT EXISTS (SELECT 1 FROM accepted_tasks a WHERE a.kind = 'request' AND a.task_id = r.id) " +
-      "AND NOT EXISTS (SELECT 1 FROM bills b WHERE b.table_number = r.table_number AND b.paid = 1 " +
-      "AND b.paid_at >= r.created_at) " +
-      "ORDER BY r.seq",
+      `AND NOT ${CLOSED} ORDER BY r.seq`,
   );
+  const selectRequestClosed = db.prepare(`SELECT ${CLOSED} AS closed FROM table_requests r WHERE r.id = ?`);
+  const insertReleaseRow = db.prepare("INSERT INTO table_releases (table_number, released_at) VALUES (?, ?)");
 
   const selectAccepted = db.prepare("SELECT * FROM accepted_tasks WHERE kind = ? AND task_id = ?");
   const insertAcceptedRow = db.prepare(
@@ -304,6 +318,14 @@ export function createBillingRepository(database: Database): BillingRepository {
 
     listPendingRequests(waiterId) {
       return selectPendingRequests.all(waiterId).map(toRequest);
+    },
+
+    isRequestClosed(request) {
+      return num(selectRequestClosed.get(request.tableRequestId)?.closed, "closed") === 1;
+    },
+
+    insertRelease(table, at) {
+      insertReleaseRow.run(table, at);
     },
 
     findAcceptedTask(kind, id) {

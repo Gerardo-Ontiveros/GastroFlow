@@ -126,3 +126,42 @@ fun FloorState.openBill(table: Int): Bill? = bills[table]?.takeIf { !it.paid }
 /** The menu grouped by category, keeping the server's order. */
 fun FloorState.menuByCategory(): List<Pair<String, List<Dish>>> =
     menu.groupBy { it.category }.toList()
+
+/**
+ * What this waiter may do at a table. Mirrors the server's rules (PROTOCOL.md, "Reglas del ciclo de la mesa")
+ * so the screen does not offer what the server would refuse.
+ *
+ * @property reason why something is off, in words for the waiter; null when everything is allowed.
+ */
+data class TableAccess(
+    val canOrder: Boolean,
+    val canRequest: Boolean,
+    val canBill: Boolean,
+    val reason: String? = null,
+)
+
+/**
+ * - A table served by ANOTHER waiter: nothing (only its waiter takes orders, sends requests and bills).
+ * - A free table: anyone may take the first order; no requests, no bill yet.
+ * - My table: the bill only once every order was delivered (or cancelled), counting the orders still
+ *   waiting in the outbox (`queued`).
+ */
+fun FloorState.accessTo(number: Int, me: String, queued: Int = 0): TableAccess {
+    val table = tables[number]
+    val owner = table?.waiterId
+    if (owner != null && owner != me) {
+        return TableAccess(canOrder = false, canRequest = false, canBill = false, reason = "La atiende ${waiterName(owner)}")
+    }
+    if (table == null || table.status == TableStatus.FREE) {
+        return TableAccess(canOrder = true, canRequest = false, canBill = false)
+    }
+    val orders = ordersFor(number)
+    val toDeliver = orders.count { !isFinished(it.status) } + queued
+    val delivered = orders.any { it.status == OrderStatus.DELIVERED }
+    val reason = when {
+        toDeliver == 1 -> "Falta 1 pedido por entregar antes de cobrar"
+        toDeliver > 1 -> "Faltan $toDeliver pedidos por entregar antes de cobrar"
+        else -> null
+    }
+    return TableAccess(canOrder = true, canRequest = true, canBill = toDeliver == 0 && delivered, reason = reason)
+}

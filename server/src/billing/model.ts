@@ -12,10 +12,13 @@ export const TABLE_LAYOUT: ReadonlyArray<{ number: number; capacity: number }> =
   { number: 8, capacity: 6 },
 ];
 
-/** free -> occupied -> awaiting_bill -> free. The ONLY source of truth for tables. */
+/**
+ * free -> occupied -> awaiting_bill -> free. The ONLY source of truth for tables.
+ * occupied/awaiting_bill -> free without a bill only when every order of the table was cancelled.
+ */
 export const TABLE_TRANSITIONS: Record<TableStatus, readonly TableStatus[]> = {
   free: ["occupied"],
-  occupied: ["awaiting_bill"],
+  occupied: ["awaiting_bill", "free"],
   awaiting_bill: ["free"],
 };
 

@@ -49,6 +49,11 @@ export function registerOrderHandlers(service: OrderService): void {
       sendError(ws, "INVALID_MESSAGE", parsed.message, msg.requestId);
       return;
     }
+    // The kitchen does not deliver: only the waiter's watch confirms it (delivery:confirmed).
+    if (parsed.value.status === "delivered") {
+      sendError(ws, "FORBIDDEN", "Only the waiter's watch confirms a delivery (delivery:confirmed)", msg.requestId);
+      return;
+    }
     const result = service.changeStatus(parsed.value.orderId, parsed.value.status);
     if (!result.ok) {
       sendError(ws, result.code, result.message, msg.requestId);

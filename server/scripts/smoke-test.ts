@@ -53,6 +53,7 @@ async function waitFor<T>(fn: () => T | undefined, timeoutMs = 2000): Promise<T>
 }
 
 const errorCode = (m: Message): unknown => (m.data as { code?: unknown }).code;
+const isError = (m: Message, code: string): boolean => m.type === "error" && errorCode(m) === code;
 const orderOf = (m: Message): Order => (m.data as { order: Order }).order;
 const ofType = (c: Conn, type: string): Message[] => c.received.filter((m) => m.type === type);
 
@@ -120,6 +121,17 @@ const item = (dishId: string, quantity = 1) => ({ dishId, quantity });
 
 function sendOrder(c: Conn, items: unknown[], extra: Record<string, unknown> = {}): Promise<Message> {
   return request(c, "order:new", { clientOrderId: nextCid(), table: 4, items, ...extra });
+}
+
+/** The whole cycle of an order: kitchen (preparing, ready), then the watch (accept, deliver). */
+async function serve(tv: Conn, watch: Conn, orderId: string): Promise<void> {
+  for (const status of ["preparing", "ready"]) {
+    const m = await request(tv, "order:status", { orderId, status });
+    assert(m.type === "ack", `${orderId} -> ${status}: ${JSON.stringify(m)}`);
+  }
+  assert((await request(watch, "task:accepted", { kind: "order", id: orderId })).type === "ack", `accept ${orderId}`);
+  const delivered = await request(watch, "delivery:confirmed", { orderId });
+  assert(delivered.type === "ack", `deliver ${orderId}: ${JSON.stringify(delivered)}`);
 }
 
 const stock = () => run.orders.service.getStock();
@@ -263,9 +275,10 @@ await test("12. Not enough inventory -> OUT_OF_STOCK, inventory unchanged", asyn
 
 await test("13. Concurrency: 3 phones x 10 orders, stock for 4 -> exactly 4 accepted", async () => {
   run.orders.service.setStock({ cheese: 4, tortilla: 100 });
+  // Each waiter at its own table (a waiter cannot order for another waiter's table).
   const replies = await Promise.all(
-    [phone1, phone2, phone3].flatMap((phone) =>
-      Array.from({ length: 10 }, () => sendOrder(phone, [item("quesadilla")])),
+    ([[phone1, 4], [phone2, 7], [phone3, 8]] as const).flatMap(([phone, table]) =>
+      Array.from({ length: 10 }, () => sendOrder(phone, [item("quesadilla")], { table })),
     ),
   );
   const accepted = replies.filter((m) => m.type === "ack");
@@ -317,8 +330,10 @@ await test("16. order:status from a phone -> FORBIDDEN", async () => {
   assert(m.type === "error" && errorCode(m) === "FORBIDDEN", `got ${JSON.stringify(m)}`);
 });
 
-await test("17. pending -> delivered -> INVALID_TRANSITION (and unknown id -> NOT_FOUND)", async () => {
-  const a = await request(tv1, "order:status", { orderId: firstOrder?.id, status: "delivered" });
+await test("17. The TV cannot deliver (FORBIDDEN); pending -> delivered -> INVALID_TRANSITION; unknown id -> NOT_FOUND", async () => {
+  const tv = await request(tv1, "order:status", { orderId: firstOrder?.id, status: "delivered" });
+  assert(isError(tv, "FORBIDDEN"), `the kitchen must not deliver: ${JSON.stringify(tv)}`);
+  const a = await request(watch1, "delivery:confirmed", { orderId: firstOrder?.id });
   assert(a.type === "error" && errorCode(a) === "INVALID_TRANSITION", `got ${JSON.stringify(a)}`);
   const b = await request(tv1, "order:status", { orderId: "o-9999", status: "preparing" });
   assert(b.type === "error" && errorCode(b) === "NOT_FOUND", `got ${JSON.stringify(b)}`);
@@ -349,8 +364,11 @@ await test("19. Cancelling an order gives the inventory back", async () => {
   assert(same(stock(), before), "inventory should be back to the start");
 });
 
-await test("20. delivery:confirmed: right watch -> delivered, other waiter -> FORBIDDEN", async () => {
+await test("20. delivery:confirmed: only after task:accepted; right watch -> delivered, other waiter -> FORBIDDEN", async () => {
   const id = firstOrder?.id;
+  const early = await request(watch1, "delivery:confirmed", { orderId: id });
+  assert(isError(early, "INVALID_TRANSITION"), `delivering without accepting: ${JSON.stringify(early)}`);
+  assert((await request(watch1, "task:accepted", { kind: "order", id })).type === "ack", "accept");
   const wrong = await request(watch2, "delivery:confirmed", { orderId: id });
   assert(wrong.type === "error" && errorCode(wrong) === "FORBIDDEN", `got ${JSON.stringify(wrong)}`);
   const asPhone = await request(phone1, "delivery:confirmed", { orderId: id });
@@ -404,7 +422,6 @@ const billOf = (m: Message): Bill => (m.data as { bill: Bill }).bill;
 const taskOf = (m: Message): AcceptedTask => (m.data as { task: AcceptedTask }).task;
 const tableEvents = (c: Conn, n: number): Table[] => ofType(c, "table:status").map(tableOf).filter((t) => t.number === n);
 const tableNow = (n: number): Table | undefined => run.billing.service.getTables().find((t) => t.number === n);
-const isError = (m: Message, code: string): boolean => m.type === "error" && errorCode(m) === code;
 const plentyOfStock = () =>
   run.orders.service.setStock({ tortilla: 200, pastor: 50, cheese: 50, horchata: 50, pineapple: 50, onion: 50, cilantro: 50 });
 const noted = (dishId: string, quantity: number, notes: string) => ({ dishId, quantity, notes });
@@ -417,6 +434,7 @@ const phoneB = await join("phone", "phone-b", "waiter-2");
 const watchA = await join("watch", "watch-a", "waiter-1");
 const watchB = await join("watch", "watch-b", "waiter-2");
 
+let table5Order: Order | undefined;
 await test("23. Phone sync has the 8 tables; the first order occupies a free table", async () => {
   const tables = phoneA.sync.tables;
   assert(tables.length === 8, `${tables.length} tables`);
@@ -424,21 +442,28 @@ await test("23. Phone sync has the 8 tables; the first order occupies a free tab
   assert(same(tables.find((t) => t.number === 5), { number: 5, capacity: 4, status: "free", waiterId: null }), "table 5 should be free");
   assert(watchA.sync.tables.length === 0 && tvB.sync.tables.length === 0, "only phones get tables in the sync");
 
-  assert((await sendOrder(phoneA, [item("quesadilla")], { table: 5 })).type === "ack", "order failed");
+  const first = await sendOrder(phoneA, [item("quesadilla")], { table: 5 });
+  assert(first.type === "ack", "order failed");
+  table5Order = orderOf(first);
   for (const phone of [phoneA, phoneB]) {
     const t = await waitFor(() => tableEvents(phone, 5)[0]);
     assert(t.status === "occupied" && t.waiterId === "waiter-1", `got ${JSON.stringify(t)}`);
   }
-  // A second order, from ANOTHER waiter, does not change the table or its waiter.
-  assert((await sendOrder(phoneB, [item("quesadilla")], { table: 5 })).type === "ack", "order failed");
+  // ANOTHER waiter cannot order for this table: only its waiter serves it.
+  const stockBefore = run.orders.service.getStock();
+  assert(isError(await sendOrder(phoneB, [item("quesadilla")], { table: 5 }), "FORBIDDEN"), "other waiter's order");
+  // A table that does not exist: refused before touching the stock.
+  assert(isError(await sendOrder(phoneA, [item("quesadilla")], { table: 99 }), "NOT_FOUND"), "table 99");
+  assert(same(run.orders.service.getStock(), stockBefore), "refused orders must not use stock");
   await sleep(100);
   assert(tableEvents(phoneB, 5).length === 1, "an occupied table must not be announced again");
   assert(tableNow(5)?.waiterId === "waiter-1", "the table keeps its first waiter");
 });
 
 await test("24. table:request reaches ONLY the watch of the table's waiter; bill -> awaiting_bill", async () => {
-  // phoneB (waiter-2) asks, but table 5 is served by waiter-1: watchA must get it.
-  const reply = await request(phoneB, "table:request", { table: 5, kind: "cutlery", note: "2 forks" });
+  // Only the waiter of the table can send its requests.
+  assert(isError(await request(phoneB, "table:request", { table: 5, kind: "waiter" }), "FORBIDDEN"), "other waiter's table");
+  const reply = await request(phoneA, "table:request", { table: 5, kind: "cutlery", note: "2 forks" });
   assert(reply.type === "ack", `got ${JSON.stringify(reply)}`);
   const acked = (reply.data as { tableRequest: TableRequest }).tableRequest;
   assert(typeof acked.createdAt === "number", `createdAt missing: ${JSON.stringify(acked)}`);
@@ -447,6 +472,10 @@ await test("24. table:request reaches ONLY the watch of the table's waiter; bill
   const got = await waitFor(() => ofType(watchA, "table:request")[0]);
   assert(same(got.data, expected) && got.requestId === undefined, `watch got ${JSON.stringify(got)}`);
 
+  // Asking for the bill waits, like bill:create, until everything was delivered.
+  const early = await request(phoneA, "table:request", { table: 5, kind: "bill" });
+  assert(isError(early, "INVALID_TRANSITION"), `bill request before delivering: ${JSON.stringify(early)}`);
+  if (table5Order) await serve(tvB, watchA, table5Order.id);
   const bill = await request(phoneA, "table:request", { table: 5, kind: "bill" }); // note is optional
   assert(bill.type === "ack", `got ${JSON.stringify(bill)}`);
   await waitFor(() => ofType(watchA, "table:request").find((m) => (m.data as TableRequest).tableRequestId === "tr-0002"));
@@ -467,7 +496,7 @@ await test("25. task:accepted marks the task and notifies the phone of the same 
 
   const ok = await request(watchA, "task:accepted", { kind: "request", id: "tr-0001" });
   assert(ok.type === "ack", `got ${JSON.stringify(ok)}`);
-  const notice = taskOf(await waitFor(() => ofType(phoneA, "task:accepted")[0]));
+  const notice = taskOf(await waitFor(() => ofType(phoneA, "task:accepted").find((m) => taskOf(m).id === "tr-0001")));
   assert(notice.kind === "request" && notice.id === "tr-0001" && notice.table === 5 && notice.waiterId === "waiter-1",
     `phone got ${JSON.stringify(notice)}`);
   assert(typeof notice.acceptedAt === "number", "acceptedAt missing");
@@ -486,7 +515,8 @@ await test("25. task:accepted marks the task and notifies the phone of the same 
   await waitFor(() => ofType(phoneA, "task:accepted").find((m) => taskOf(m).id === order.id));
 
   await sleep(100);
-  assert(ofType(phoneA, "task:accepted").length === 2, `phoneA got ${ofType(phoneA, "task:accepted").length} notices`);
+  // 3 = the order served in test 24 + tr-0001 + this order.
+  assert(ofType(phoneA, "task:accepted").length === 3, `phoneA got ${ofType(phoneA, "task:accepted").length} notices`);
   assert(ofType(phoneB, "task:accepted").length === 0, "the phone of waiter-2 was notified");
 });
 
@@ -494,12 +524,20 @@ let firstBill: Bill | undefined;
 
 await test("26. bill:create groups by dish + notes, ignores cancelled, tip and split checked by hand", async () => {
   // Order A: 2x tacos (sin cebolla) + 1x horchata
-  await sendOrder(phoneA, [noted("tacos_pastor", 2, "sin cebolla"), item("agua_horchata")], { table: 6 });
+  const a = orderOf(await sendOrder(phoneA, [noted("tacos_pastor", 2, "sin cebolla"), item("agua_horchata")], { table: 6 }));
   // Order B: 1x tacos (sin cebolla) + 1x tacos (no notes) + 1x horchata
-  await sendOrder(phoneA, [noted("tacos_pastor", 1, "sin cebolla"), item("tacos_pastor"), item("agua_horchata")], { table: 6 });
+  const b = orderOf(await sendOrder(phoneA, [noted("tacos_pastor", 1, "sin cebolla"), item("tacos_pastor"), item("agua_horchata")], { table: 6 }));
   // Order C: cancelled -> must NOT appear
   const cancelled = orderOf(await sendOrder(phoneA, [item("quesadilla")], { table: 6 }));
   assert((await request(tvB, "order:status", { orderId: cancelled.id, status: "cancelled" })).type === "ack", "cancel");
+
+  // No bill while A and B are still in the kitchen.
+  const early = await request(phoneA, "bill:create", { table: 6 });
+  assert(isError(early, "INVALID_TRANSITION"), `bill before delivering: ${JSON.stringify(early)}`);
+  assert(String((early.data as { message: string }).message).includes(a.id), "the error names what is missing");
+  assert(tableNow(6)?.status === "occupied", "a refused bill must not touch the table");
+  await serve(tvB, watchA, a.id);
+  await serve(tvB, watchA, b.id);
 
   const reply = await request(phoneA, "bill:create", { table: 6, tipPercent: 15, splitBetween: 3 });
   assert(reply.type === "ack", `got ${JSON.stringify(reply)}`);
@@ -527,9 +565,12 @@ await test("27. bill:create again recalculates the SAME bill; a stale bill canno
     `recalc ${JSON.stringify(again)}`);
 
   // A dessert arrives after asking for the bill: the bill is outdated until bill:create again.
-  assert((await sendOrder(phoneA, [item("quesadilla")], { table: 6 })).type === "ack", "late order");
+  const late = orderOf(await sendOrder(phoneA, [item("quesadilla")], { table: 6 }));
   const stale = await request(phoneA, "bill:paid", { billId: "b-0001", method: "cash" });
   assert(isError(stale, "INVALID_TRANSITION"), `stale bill: ${JSON.stringify(stale)}`);
+  await serve(tvB, watchA, late.id);
+  const stillStale = await request(phoneA, "bill:paid", { billId: "b-0001", method: "cash" });
+  assert(isError(stillStale, "INVALID_TRANSITION"), "delivered, but the bill still lacks the dessert");
 
   const fresh = billOf(await request(phoneA, "bill:create", { table: 6, tipPercent: 10, splitBetween: 2 }));
   // 46000 + 4500 = 50500 · tip 5050 · total 55550 · per person 27775
@@ -551,17 +592,20 @@ await test("28. bill:paid frees the table and closes its orders for the next cus
   assert(isError(await request(phoneA, "bill:create", { table: 6 }), "NOT_FOUND"), "paid orders must not be billed again");
 
   // New customers, new waiter: they start from zero and get a NEW bill (b-0002 -> b-0001 was not duplicated).
-  assert((await sendOrder(phoneB, [item("quesadilla")], { table: 6 })).type === "ack", "new order");
+  const fresh = orderOf(await sendOrder(phoneB, [item("quesadilla")], { table: 6 }));
   await waitFor(() => tableEvents(phoneA, 6).find((x) => x.status === "occupied" && x.waiterId === "waiter-2"));
+  await serve(tvB, watchB, fresh.id);
+  assert(isError(await request(phoneA, "bill:create", { table: 6 }), "FORBIDDEN"), "only the table's waiter bills it");
   const next = billOf(await request(phoneB, "bill:create", { table: 6 }));
   assert(next.id === "b-0002" && next.lines.length === 1 && next.subtotal === 4500, `next ${JSON.stringify(next)}`);
   assert(next.tip === 0 && next.total === 4500 && next.perPerson === 4500, "defaults: tip 0, split 1");
 });
 
-await test("29. Paying a bill twice -> INVALID_TRANSITION; unknown bill -> NOT_FOUND", async () => {
+await test("29. Paying a bill twice -> INVALID_TRANSITION; unknown bill -> NOT_FOUND; another waiter -> FORBIDDEN", async () => {
   const twice = await request(phoneA, "bill:paid", { billId: "b-0001", method: "cash" });
   assert(isError(twice, "INVALID_TRANSITION"), `got ${JSON.stringify(twice)}`);
   assert(isError(await request(phoneA, "bill:paid", { billId: "b-9999", method: "cash" }), "NOT_FOUND"), "unknown bill");
+  assert(isError(await request(phoneA, "bill:paid", { billId: "b-0002", method: "cash" }), "FORBIDDEN"), "table 6 is waiter-2's");
   assert(tableNow(6)?.status === "awaiting_bill", "the failed payment must not touch the table");
 });
 
@@ -602,16 +646,17 @@ await test("32. Restart with the same database -> tables, bills, requests and ta
 
   startRun({ dbPath: mainDb });
   const phone = await join("phone", "phone-after", "waiter-1");
+  const phone2 = await join("phone", "phone-after-2", "waiter-2"); // table 6 is served by waiter-2
   const watch2 = await join("watch", "watch-after-2", "waiter-2");
   const watch1 = await join("watch", "watch-after-1", "waiter-1");
   assert(same(phone.sync.tables, before), `before ${JSON.stringify(before)} / after ${JSON.stringify(phone.sync.tables)}`);
   assert(phone.sync.tables.find((t) => t.number === 6)?.status === "awaiting_bill", "table 6 should be awaiting_bill");
 
   assert(isError(await request(phone, "bill:paid", { billId: "b-0001", method: "cash" }), "INVALID_TRANSITION"), "b-0001 stays paid");
-  const recalc = billOf(await request(phone, "bill:create", { table: 6, tipPercent: 20, splitBetween: 1 }));
+  const recalc = billOf(await request(phone2, "bill:create", { table: 6, tipPercent: 20, splitBetween: 1 }));
   assert(recalc.id === "b-0002" && recalc.total === 5400, `open bill ${JSON.stringify(recalc)}`); // 4500 + 900
 
-  const req = await request(phone, "table:request", { table: 6, kind: "waiter" });
+  const req = await request(phone2, "table:request", { table: 6, kind: "waiter" });
   const id = (req.data as { tableRequest: TableRequest }).tableRequest.tableRequestId;
   assert(id === "tr-0003", `request id ${id} should continue after tr-0002`);
   await waitFor(() => ofType(watch2, "table:request")[0]); // table 6 is served by waiter-2
@@ -621,7 +666,7 @@ await test("32. Restart with the same database -> tables, bills, requests and ta
   await sleep(100);
   assert(ofType(phone, "task:accepted").length === 0, "an already accepted task must not notify again");
 
-  const pay = await request(phone, "bill:paid", { billId: "b-0002", method: "cash" });
+  const pay = await request(phone2, "bill:paid", { billId: "b-0002", method: "cash" });
   assert(pay.type === "ack" && billOf(pay).paid, `pay ${JSON.stringify(pay)}`);
   await waitFor(() => tableEvents(phone, 6).find((t) => t.status === "free"));
 });
@@ -636,6 +681,7 @@ const watchW1 = await join("watch", "watch-w1", "waiter-1");
 const watchW2 = await join("watch", "watch-w2", "waiter-1"); // a second watch of the SAME waiter
 const watchOther = await join("watch", "watch-w3", "waiter-2");
 let readyOrder: Order | undefined;
+let firstW: Order | undefined;
 
 await test("33. Every sync has serverTime; only the watch gets tableRequests and acceptedTasks", async () => {
   for (const c of [tvW, phoneW, watchW1]) {
@@ -646,10 +692,11 @@ await test("33. Every sync has serverTime; only the watch gets tableRequests and
 });
 
 await test("34. task:accepted reaches the OTHER watches of the waiter, not the sender; the sync keeps what is pending", async () => {
-  assert((await sendOrder(phoneW, [item("quesadilla")], { table: 3 })).type === "ack", "order");
+  firstW = orderOf(await sendOrder(phoneW, [item("quesadilla")], { table: 3 }));
   await waitFor(() => tableEvents(watchW1, 3).find((t) => t.status === "occupied"));
   await request(phoneW, "table:request", { table: 3, kind: "cutlery" }); // tr-0001
-  await request(phoneW, "table:request", { table: 3, kind: "bill" }); // tr-0002
+  await serve(tvW, watchW1, firstW.id); // the bill can only be asked for once everything was delivered
+  assert((await request(phoneW, "table:request", { table: 3, kind: "bill" })).type === "ack", "tr-0002"); // tr-0002
   readyOrder = orderOf(await sendOrder(phoneW, [item("quesadilla")], { table: 3 }));
   await request(tvW, "order:status", { orderId: readyOrder.id, status: "preparing" });
   await request(tvW, "order:status", { orderId: readyOrder.id, status: "ready" });
@@ -658,10 +705,11 @@ await test("34. task:accepted reaches the OTHER watches of the waiter, not the s
   assert((await request(watchW1, "task:accepted", { kind: "request", id: "tr-0001" })).type === "ack", "accept tr-0001");
   await waitFor(() => ofType(watchW2, "task:accepted").find((m) => taskOf(m).id === "tr-0001"));
   await sleep(100);
-  assert(ofType(watchW2, "task:accepted").length === 2, `watch 2 got ${ofType(watchW2, "task:accepted").length}`);
+  // 3 = firstW + the ready order + tr-0001.
+  assert(ofType(watchW2, "task:accepted").length === 3, `watch 2 got ${ofType(watchW2, "task:accepted").length}`);
   assert(ofType(watchW1, "task:accepted").length === 0, "the watch that accepted must not get its own notice");
   assert(ofType(watchOther, "task:accepted").length === 0, "another waiter's watch was notified");
-  assert(ofType(phoneW, "task:accepted").length === 2, "the phone keeps getting the notice");
+  assert(ofType(phoneW, "task:accepted").length === 3, "the phone keeps getting the notice");
   await request(watchW2, "task:accepted", { kind: "request", id: "tr-0001" }); // resend from watch 2
   await sleep(100);
   assert(ofType(watchW1, "task:accepted").length === 0, "a resend must not notify again");
@@ -694,10 +742,32 @@ await test("35. table:status reaches the table's watch; paying closes its pendin
   const fresh = (await join("watch", "after-new", "waiter-1")).sync.tableRequests ?? [];
   assert(same(fresh.map((r) => r.tableRequestId), ["tr-0003"]), `fresh ${JSON.stringify(fresh)}`);
 });
+
+await test("36. Cancelling every order frees the table and closes its requests; a closed request cannot be accepted", async () => {
+  const order = orderOf(await sendOrder(phoneW, [item("quesadilla")], { table: 2 }));
+  await waitFor(() => tableEvents(phoneW, 2).find((t) => t.status === "occupied"));
+  const req = await request(phoneW, "table:request", { table: 2, kind: "waiter" });
+  const id = (req.data as { tableRequest: TableRequest }).tableRequest.tableRequestId;
+
+  assert((await request(tvW, "order:status", { orderId: order.id, status: "cancelled" })).type === "ack", "cancel");
+  for (const c of [phoneW, watchW1]) {
+    const freed = await waitFor(() => tableEvents(c, 2).find((t) => t.status === "free"));
+    assert(freed.waiterId === null, "a free table has no waiter");
+  }
+  const pending = (await join("watch", "after-cancel", "waiter-1")).sync.tableRequests ?? [];
+  assert(!pending.some((r) => r.tableRequestId === id), `the request of the emptied table is closed: ${JSON.stringify(pending)}`);
+  assert(isError(await request(watchW1, "task:accepted", { kind: "request", id }), "INVALID_TRANSITION"), "closed request");
+  assert(isError(await request(phoneW, "bill:create", { table: 2 }), "NOT_FOUND"), "nothing to bill");
+
+  // The table is free again: anyone (here waiter-2) can seat new customers.
+  const phoneOther = await join("phone", "phone-w-other", "waiter-2");
+  assert((await sendOrder(phoneOther, [item("quesadilla")], { table: 2 })).type === "ack", "new customers");
+  assert(tableNow(2)?.waiterId === "waiter-2", "the table changed waiter");
+});
 await stopRun();
 
 // ----- Shared connection (src/db.ts) -----
-await test("36. One shared connection: a nested transaction joins the outer one (commit and rollback together)", async () => {
+await test("37. One shared connection: a nested transaction joins the outer one (commit and rollback together)", async () => {
   const db = openDatabase(path.join(tmpDir, "shared.db"));
   try {
     db.connection.exec("CREATE TABLE t (n INTEGER)");

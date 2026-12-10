@@ -35,6 +35,7 @@ import com.gastroflow.phone.data.protocol.TableStatus
 import com.gastroflow.phone.data.ws.ConnectionState
 import com.gastroflow.phone.domain.FloorState
 import com.gastroflow.phone.domain.dish
+import com.gastroflow.phone.domain.accessTo
 import com.gastroflow.phone.domain.ordersFor
 import com.gastroflow.phone.domain.requestLabel
 import com.gastroflow.phone.domain.tableStatusLabel
@@ -64,6 +65,7 @@ private val REQUESTS = listOf(TableRequestKind.WAITER, TableRequestKind.CUTLERY,
 fun TableScreen(
     number: Int,
     floor: FloorState,
+    waiterId: String,
     connection: ConnectionState,
     pending: List<NewOrderData>,
     fresh: Set<String>,
@@ -78,6 +80,7 @@ fun TableScreen(
     val orders = floor.ordersFor(number)
     val waiting = pending.filter { it.table == number }
     val free = status == TableStatus.FREE
+    val access = floor.accessTo(number, waiterId, queued = waiting.size)
     var askNote by rememberSaveable { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().background(Gastro.colors.background).grain()) {
@@ -99,7 +102,7 @@ fun TableScreen(
                 SecondaryButton(
                     text = requestLabel(kind),
                     icon = requestIcon(kind),
-                    enabled = !free && busyRequest == null,
+                    enabled = access.canRequest && busyRequest == null,
                     selected = busyRequest == kind,
                     accent = Palette.azulTalavera,
                     stacked = true,
@@ -151,6 +154,14 @@ fun TableScreen(
                 }
             }
         }
+        access.reason?.let { reason ->
+            Text(
+                reason,
+                style = GastroType.hint,
+                color = Gastro.colors.textMuted,
+                modifier = Modifier.padding(horizontal = Spacing.l, vertical = Spacing.s),
+            )
+        }
         Row(
             Modifier
                 .fillMaxWidth()
@@ -165,13 +176,14 @@ fun TableScreen(
                 text = "Tomar orden",
                 icon = R.drawable.ic_restaurant_menu,
                 onClick = onTakeOrder,
+                enabled = access.canOrder,
                 modifier = Modifier.weight(1f),
             )
             PrimaryButton(
                 text = "Pedir cuenta",
                 icon = R.drawable.ic_receipt_long,
                 onClick = onBill,
-                enabled = orders.isNotEmpty() && !free,
+                enabled = access.canBill,
                 modifier = Modifier.weight(1.2f),
             )
         }
